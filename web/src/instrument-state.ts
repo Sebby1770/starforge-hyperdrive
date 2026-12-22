@@ -19,8 +19,57 @@ export const MODES = [
   "Tide",
   "Pulsar",
   "Forge",
-  "Eclipse"
+  "Eclipse",
+  "Hyperdrive",
+  "Singularity",
+  "Galaxy",
+  "Supernova",
+  "Julia",
+  "Titan",
+  "Shard",
+  "Horizon"
 ] as const;
+
+/** One line on what each mode is, in mode order. */
+export const MODE_NOTES: readonly string[] = [
+  "Folded curtains around a bright core",
+  "Corona and rings",
+  "Hard-edged lanes",
+  "Concentric rings, receding",
+  "Soft cloud, no structure",
+  "A woven grid of points",
+  "Spectral bands along the radius",
+  "Six turning arms",
+  "A horizontal swell",
+  "A breathing white core",
+  "Heat and embers",
+  "A dark disk with a bright rim",
+  "Stars streaking past. Hold to jump",
+  "A black hole, ray-traced through curved space",
+  "A spiral with dust lanes and star nurseries",
+  "Filaments on an expanding shell",
+  "A fractal that never stops changing",
+  "A ringed giant. The pointer moves the sun",
+  "Drifting crystal, lit from the pointer",
+  "A giant star setting over the sea"
+];
+
+/**
+ * Order the interface shows the modes in: the full scenes first, then the
+ * classic fields. Mode numbers themselves never move, because links use them.
+ */
+export const SCENE_ORDER: readonly number[] = [
+  13, 12, 14, 17, 15, 19, 16, 18, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11
+];
+
+/** The mode `step` places along that order, wrapping at both ends. */
+export function neighbourMode(mode: number, step: number): number {
+  const count = SCENE_ORDER.length;
+  return SCENE_ORDER[(((SCENE_ORDER.indexOf(mode) + step) % count) + count) % count];
+}
+
+/** Mode a visitor with no share link lands on. */
+export const OPENING_MODE = 13;
 
 export type ModeName = (typeof MODES)[number];
 
@@ -46,9 +95,6 @@ export const TIER_SCALES: Record<Exclude<QualityTier, "auto">, number> = {
 /** Scales the adaptive controller is allowed to choose between. */
 export const ADAPTIVE_SCALES = [2, 3, 4, 6] as const;
 
-/** Resolution used for PNG export, rendered natively rather than upscaled. */
-export const EXPORT_SCALE = 8;
-
 export const TILE_WIDTH = 160;
 export const TILE_HEIGHT = 98;
 
@@ -58,6 +104,8 @@ export type InstrumentState = {
   seed: number;
   speed: number;
   hue: number;
+  /** Strength of the bloom added when the frame is presented. */
+  glow: number;
   quality: QualityTier;
 };
 
@@ -69,12 +117,18 @@ export const MAX_SPEED = 300;
 export const MIN_HUE = 0;
 export const MAX_HUE = 360;
 
+export const MIN_GLOW = 0;
+export const MAX_GLOW = 100;
+/** Latest moment a held link can name: ten hours, well inside f32 precision. */
+export const MAX_HELD_MS = 36_000_000;
+
 export const DEFAULT_STATE: InstrumentState = {
   mode: 0,
   intensity: 76,
   seed: 1770,
   speed: 100,
   hue: 0,
+  glow: 45,
   quality: "auto"
 };
 
@@ -127,6 +181,7 @@ export function normaliseState(state: InstrumentState): InstrumentState {
     seed: boundedInteger(String(state.seed), 0, MAX_SEED, DEFAULT_STATE.seed),
     speed: boundedInteger(String(state.speed), MIN_SPEED, MAX_SPEED, DEFAULT_STATE.speed),
     hue: boundedInteger(String(state.hue), MIN_HUE, MAX_HUE, DEFAULT_STATE.hue),
+    glow: boundedInteger(String(state.glow), MIN_GLOW, MAX_GLOW, DEFAULT_STATE.glow),
     quality: normaliseQuality(state.quality)
   };
 }
@@ -148,6 +203,7 @@ export function parseInstrumentState(search: string): InstrumentState {
     seed: boundedInteger(params.get("seed"), 0, MAX_SEED, DEFAULT_STATE.seed),
     speed: boundedInteger(params.get("speed"), MIN_SPEED, MAX_SPEED, DEFAULT_STATE.speed),
     hue: boundedInteger(params.get("hue"), MIN_HUE, MAX_HUE, DEFAULT_STATE.hue),
+    glow: boundedInteger(params.get("glow"), MIN_GLOW, MAX_GLOW, DEFAULT_STATE.glow),
     quality: normaliseQuality(params.get("quality"))
   });
 }
@@ -177,7 +233,72 @@ export function instrumentSearchParams(state: InstrumentState): URLSearchParams 
     params.set("hue", String(normalised.hue));
   }
 
+  if (normalised.glow !== DEFAULT_STATE.glow) {
+    params.set("glow", String(normalised.glow));
+  }
+
   return params;
+}
+
+/** The moment a paused link was held at, or null for a link that should play. */
+export function parseHeldTime(search: string): number | null {
+  const value = new URLSearchParams(search).get("t");
+  const held = boundedInteger(value, 0, MAX_HELD_MS, -1);
+  return held < 0 ? null : held;
+}
+
+/** Where the pointer rested, in the engine's field units. */
+export type HeldPointer = { x: number; y: number };
+
+/** Far enough for the widest frame, near enough that a link cannot hide a scene. */
+const MAX_HELD_POINTER = 2;
+
+/** Rounded the way a link stores it, so a held frame and its link agree. */
+export function heldPointer(x: number, y: number): HeldPointer {
+  const settle = (value: number) => {
+    const bounded = Math.min(MAX_HELD_POINTER, Math.max(-MAX_HELD_POINTER, value));
+    return Number.isFinite(bounded) ? Math.round(bounded * 1000) / 1000 || 0 : 0;
+  };
+  return { x: settle(x), y: settle(y) };
+}
+
+/** The pointer position a held link carries, or the centre. */
+export function parseHeldPointer(search: string): HeldPointer {
+  const params = new URLSearchParams(search);
+  return heldPointer(Number(params.get("x") ?? 0), Number(params.get("y") ?? 0));
+}
+
+/** Link parameters for one exact frame: the composition, its moment, its pointer. */
+export function heldSearchParams(
+  state: InstrumentState,
+  heldMs: number,
+  pointer: HeldPointer
+): URLSearchParams {
+  const params = instrumentSearchParams(state);
+  const { x, y } = heldPointer(pointer.x, pointer.y);
+  params.set("t", String(Math.round(heldMs)));
+
+  if (x !== 0 || y !== 0) {
+    params.set("x", String(x));
+    params.set("y", String(y));
+  }
+
+  return params;
+}
+
+/** Still-image sizes on offer. Anything up to 8192 on a side is renderable. */
+export const EXPORT_FORMATS = [
+  { id: "native", name: "Classic", width: 1280, height: 784 },
+  { id: "hd", name: "Desktop HD", width: 1920, height: 1080 },
+  { id: "4k", name: "Desktop 4K", width: 3840, height: 2160 },
+  { id: "phone", name: "Phone", width: 1440, height: 3120 },
+  { id: "square", name: "Square", width: 2048, height: 2048 }
+] as const;
+
+export type ExportFormat = (typeof EXPORT_FORMATS)[number];
+
+export function exportFormat(id: string): ExportFormat {
+  return EXPORT_FORMATS.find((format) => format.id === id) ?? EXPORT_FORMATS[0];
 }
 
 /**
@@ -203,7 +324,15 @@ export const PRESETS: ReadonlyArray<{
   { id: "flood", name: "Flood", state: { mode: 8, intensity: 92, seed: 424242, speed: 80, hue: 0 } },
   { id: "beacon", name: "Beacon", state: { mode: 9, intensity: 110, seed: 1201, speed: 150, hue: 200 } },
   { id: "crucible", name: "Crucible", state: { mode: 10, intensity: 124, seed: 9009, speed: 90, hue: 0 } },
-  { id: "occultation", name: "Occultation", state: { mode: 11, intensity: 108, seed: 314159, speed: 40, hue: 30 } }
+  { id: "occultation", name: "Occultation", state: { mode: 11, intensity: 108, seed: 314159, speed: 40, hue: 30 } },
+  { id: "jump", name: "Jump", state: { mode: 12, intensity: 104, seed: 1977, speed: 140, hue: 0 } },
+  { id: "gargantua", name: "Gargantua", state: { mode: 13, intensity: 92, seed: 99, speed: 100, hue: 0 } },
+  { id: "andromeda", name: "Andromeda", state: { mode: 14, intensity: 112, seed: 31, speed: 100, hue: 0 } },
+  { id: "crab", name: "Crab", state: { mode: 15, intensity: 88, seed: 1054, speed: 90, hue: 0 } },
+  { id: "seahorse", name: "Seahorse", state: { mode: 16, intensity: 100, seed: 99, speed: 60, hue: 0 } },
+  { id: "saturnine", name: "Saturnine", state: { mode: 17, intensity: 98, seed: 1610, speed: 100, hue: 0 } },
+  { id: "rose-window", name: "Rose Window", state: { mode: 18, intensity: 110, seed: 1770, speed: 80, hue: 0 } },
+  { id: "red-dusk", name: "Red Dusk", state: { mode: 19, intensity: 90, seed: 99, speed: 100, hue: 0 } }
 ];
 
 /** Pixel dimensions the engine renders at for a given scale. */

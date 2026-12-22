@@ -2,19 +2,29 @@ import { describe, expect, it } from "vitest";
 import {
   ADAPTIVE_SCALES,
   DEFAULT_STATE,
-  EXPORT_SCALE,
+  EXPORT_FORMATS,
+  MAX_HELD_MS,
   MAX_INTENSITY,
   MAX_SEED,
   MAX_SPEED,
   MIN_INTENSITY,
   MODES,
+  MODE_NOTES,
+  OPENING_MODE,
+  SCENE_ORDER,
   PRESETS,
   QUALITY_TIERS,
   TIER_SCALES,
   TILE_HEIGHT,
   TILE_WIDTH,
   boundedInteger,
+  exportFormat,
   instrumentSearchParams,
+  neighbourMode,
+  heldPointer,
+  heldSearchParams,
+  parseHeldPointer,
+  parseHeldTime,
   nextAdaptiveScale,
   normaliseQuality,
   normaliseState,
@@ -41,8 +51,8 @@ describe("boundedInteger", () => {
 
 describe("parseInstrumentState", () => {
   it("reads a complete query string", () => {
-    const state = parseInstrumentState("?mode=circuit&intensity=94&seed=1770&speed=150&quality=high&hue=40");
-    expect(state).toEqual({ mode: 2, intensity: 94, seed: 1770, speed: 150, hue: 40, quality: "high" });
+    const state = parseInstrumentState("?mode=circuit&intensity=94&seed=1770&speed=150&quality=high&hue=40&glow=80");
+    expect(state).toEqual({ mode: 2, intensity: 94, seed: 1770, speed: 150, hue: 40, glow: 80, quality: "high" });
   });
 
   it("resolves every documented mode name case-insensitively", () => {
@@ -92,9 +102,11 @@ describe("normaliseState", () => {
       seed: MAX_SEED + 5000,
       speed: -20,
       hue: -40,
+      glow: 900,
       quality: "auto"
     });
     expect(state.hue).toBe(0);
+    expect(state.glow).toBe(100);
     expect(state.intensity).toBe(MIN_INTENSITY);
     expect(state.seed).toBe(MAX_SEED);
     expect(state.speed).toBe(0);
@@ -113,7 +125,7 @@ describe("normaliseQuality", () => {
 
 describe("instrumentSearchParams", () => {
   it("round-trips through the parser", () => {
-    const state = { mode: 6, intensity: 111, seed: 9090, speed: 175, hue: 90, quality: "ultra" as const };
+    const state = { mode: 6, intensity: 111, seed: 9090, speed: 175, hue: 90, glow: 12, quality: "ultra" as const };
     expect(parseInstrumentState(`?${instrumentSearchParams(state).toString()}`)).toEqual(state);
   });
 
@@ -129,14 +141,34 @@ describe("instrumentSearchParams", () => {
     expect(params.has("speed")).toBe(false);
     expect(params.has("quality")).toBe(false);
     expect(params.has("hue")).toBe(false);
+    expect(params.has("glow")).toBe(false);
     expect(params.get("mode")).toBe("aurora");
   });
 });
 
 describe("presets", () => {
-  it("covers twelve named field modes", () => {
-    expect(MODES).toHaveLength(12);
-    expect(PRESETS).toHaveLength(12);
+  it("gives every mode a note, a preset and one place in the strip", () => {
+    const every = MODES.map((_, mode) => mode);
+    expect(MODES).toHaveLength(20);
+    expect(MODE_NOTES).toHaveLength(MODES.length);
+    expect(PRESETS.map((preset) => preset.state.mode).sort((a, b) => a - b)).toEqual(every);
+    expect([...SCENE_ORDER].sort((a, b) => a - b)).toEqual(every);
+    expect(MODES[OPENING_MODE]).toBe("Singularity");
+  });
+
+  it("never renumbers or renames the modes that shipped before 1.0", () => {
+    expect(MODES.slice(0, 12)).toEqual([
+      "Aurora", "Solar", "Circuit", "Tunnel", "Nebula", "Lattice",
+      "Prism", "Vortex", "Tide", "Pulsar", "Forge", "Eclipse"
+    ]);
+  });
+
+  it("steps through the strip and wraps at both ends", () => {
+    const first = SCENE_ORDER[0];
+    const last = SCENE_ORDER[SCENE_ORDER.length - 1];
+    expect(neighbourMode(last, 1)).toBe(first);
+    expect(neighbourMode(first, -1)).toBe(last);
+    expect(neighbourMode(neighbourMode(7, 1), -1)).toBe(7);
   });
 
   it("declares a unique, in-range composition for each entry", () => {
@@ -146,6 +178,7 @@ describe("presets", () => {
     PRESETS.forEach((preset) => {
       expect(normaliseState({ ...DEFAULT_STATE, ...preset.state })).toEqual({
         ...preset.state,
+        glow: DEFAULT_STATE.glow,
         quality: DEFAULT_STATE.quality
       });
     });
@@ -159,19 +192,12 @@ describe("presets", () => {
 });
 
 describe("resolution ladder", () => {
-  it("keeps one aspect ratio across every tier and the export size", () => {
+  it("keeps one aspect ratio across every tier", () => {
     const base = TILE_WIDTH / TILE_HEIGHT;
-    const scales = [...ADAPTIVE_SCALES, EXPORT_SCALE];
-
-    scales.forEach((scale) => {
+    ADAPTIVE_SCALES.forEach((scale) => {
       const { width, height } = resolutionForScale(scale);
       expect(width / height).toBeCloseTo(base, 10);
     });
-  });
-
-  it("exports above every tier the animation loop can select", () => {
-    expect(EXPORT_SCALE).toBeGreaterThan(Math.max(...ADAPTIVE_SCALES));
-    expect(resolutionForScale(EXPORT_SCALE)).toEqual({ width: 1280, height: 784 });
   });
 
   it("maps every named tier onto an adaptive scale", () => {
@@ -228,5 +254,48 @@ describe("nextAdaptiveScale", () => {
 
   it("recovers from an unknown scale", () => {
     expect(nextAdaptiveScale(99, 8, budget)).toBe(ADAPTIVE_SCALES[0]);
+  });
+});
+
+describe("held links", () => {
+  it("reads the moment, and tells a playing link from one held at zero", () => {
+    expect(parseHeldTime("?mode=solar")).toBeNull();
+    expect(parseHeldTime("?t=0")).toBe(0);
+    expect(parseHeldTime("?t=61234")).toBe(61234);
+  });
+
+  it("carries the pointer, so the frame is reproduced exactly", () => {
+    const held = heldPointer(0.123456, -0.98765);
+    const query = heldSearchParams(DEFAULT_STATE, 1234.4, held).toString();
+    expect(parseHeldTime(query)).toBe(1234);
+    expect(parseHeldPointer(query)).toEqual(held);
+    expect(held).toEqual({ x: 0.123, y: -0.988 });
+  });
+
+  it("leaves a centred pointer out and refuses a hostile one", () => {
+    expect(heldSearchParams(DEFAULT_STATE, 0, { x: 0, y: -0.0001 }).has("x")).toBe(false);
+    expect(parseHeldPointer("?x=1e9&y=-1e9")).toEqual({ x: 2, y: -2 });
+    expect(parseHeldPointer("?x=nope&y=NaN")).toEqual({ x: 0, y: 0 });
+  });
+
+  it("ignores nonsense and clamps the rest", () => {
+    expect(parseHeldTime("?t=soon")).toBeNull();
+    expect(parseHeldTime("?t=")).toBeNull();
+    expect(parseHeldTime("?t=-5")).toBe(0);
+    expect(parseHeldTime("?t=1e99")).toBe(MAX_HELD_MS);
+  });
+});
+
+describe("export formats", () => {
+  it("stay within what the engine accepts and video-safe even sizes", () => {
+    for (const { width, height } of EXPORT_FORMATS) {
+      expect(Math.max(width, height)).toBeLessThanOrEqual(8192);
+      expect((width % 2) + (height % 2)).toBe(0);
+    }
+  });
+
+  it("falls back to the first for an unknown id", () => {
+    expect(exportFormat("4k").width).toBe(3840);
+    expect(exportFormat("imax")).toBe(EXPORT_FORMATS[0]);
   });
 });

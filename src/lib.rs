@@ -195,6 +195,14 @@ pub extern "C" fn render_band(elapsed_ms: f32, y_start: u32, y_end: u32) -> f32 
     render_rows(framebuffer, elapsed_ms, state, start, end, 0)
 }
 
+/// How far to widen the view so the subject of a portrait frame is not cut off.
+///
+/// Exactly 1.0 for anything at least as wide as it is tall, which covers every
+/// tier of the resolution ladder and so leaves those pixels untouched.
+fn field_zoom(aspect: f32) -> f32 {
+    (1.0 / aspect).max(1.0)
+}
+
 /// Whole rows of `width` pixels that fit in the framebuffer at once.
 fn strip_capacity(width: usize) -> usize {
     MAX_BUFFER_LEN / (width * CHANNELS)
@@ -203,9 +211,9 @@ fn strip_capacity(width: usize) -> usize {
 /// Select an arbitrary frame size, for stills that are not on the tile ladder.
 ///
 /// Edges clamp to `1..=8192`. The frame may be far larger than the framebuffer:
-/// render it in strips of at most `max_strip_rows()` rows. The vertical field of
-/// view is fixed, so a wider or taller frame reveals or crops the sides rather
-/// than stretching the picture.
+/// render it in strips of at most `max_strip_rows()` rows. The picture is never
+/// stretched: wide frames reveal more at the sides, tall ones more above and
+/// below (see `field_zoom`).
 #[unsafe(no_mangle)]
 pub extern "C" fn set_frame(width: u32, height: u32) {
     unsafe {
@@ -320,16 +328,17 @@ fn render_rows(
     };
 
     let aspect = width as f32 / height as f32;
+    let zoom = field_zoom(aspect);
     let inv_width = 1.0 / width as f32;
     let inv_height = 1.0 / height as f32;
     let mut flux_total = 0.0_f32;
 
     for y in y_start..y_end {
-        let ny = ((y as f32 * inv_height) - 0.5) * 2.0;
+        let ny = ((y as f32 * inv_height) - 0.5) * 2.0 * zoom;
         let row = (y - origin) * width * CHANNELS;
 
         for x in 0..width {
-            let nx = ((x as f32 * inv_width) - 0.5) * 2.0 * aspect;
+            let nx = ((x as f32 * inv_width) - 0.5) * 2.0 * aspect * zoom;
             let dx = nx - pointer_x;
             let dy = ny - pointer_y;
             let pointer_dist = libm::sqrtf(dx * dx + dy * dy);

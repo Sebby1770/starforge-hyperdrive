@@ -14,8 +14,8 @@ use core::ops::{Add, Mul, Sub};
 
 use crate::fastmath::{abs, cos, exp_neg, sin};
 use crate::{
-    CHANNELS, RenderState, clamp, fract, mix, mix_seed, seed_components, smoothstep, to_byte,
-    tonemap,
+    CHANNELS, RenderState, clamp, field_zoom, fract, mix, mix_seed, seed_components, smoothstep,
+    to_byte, tonemap,
 };
 
 /// First mode index handled by this module.
@@ -173,7 +173,7 @@ impl Frame {
             seed: state.seed,
             a,
             b,
-            pixel: 2.0 / state.height as f32,
+            pixel: 2.0 / (state.height.min(state.width)) as f32,
             hue: hue_rotation(state.hue),
             eye,
             forward,
@@ -237,16 +237,17 @@ pub(crate) fn render_rows(
     } as fn(f32, f32, &Frame) -> V3;
 
     let aspect = state.width as f32 / state.height as f32;
+    let zoom = field_zoom(aspect);
     let inv_width = 1.0 / state.width as f32;
     let inv_height = 1.0 / state.height as f32;
     let mut flux_total = 0.0_f32;
 
     for y in y_start..y_end {
-        let ny = (y as f32 * inv_height - 0.5) * 2.0;
+        let ny = (y as f32 * inv_height - 0.5) * 2.0 * zoom;
         let row = (y - origin) * state.width * CHANNELS;
 
         for x in 0..state.width {
-            let nx = (x as f32 * inv_width - 0.5) * 2.0 * aspect;
+            let nx = (x as f32 * inv_width - 0.5) * 2.0 * aspect * zoom;
             let light = frame.turn_hue(scene(nx, ny, &frame)) * (state.intensity * 1.3);
             let luminance = light.x * 0.299 + light.y * 0.587 + light.z * 0.114;
             flux_total += clamp(luminance, 0.0, 1.6);
@@ -389,7 +390,10 @@ fn sky(d: V3, f: &Frame) -> V3 {
         3,
     );
     let glow = smoothstep(0.48, 0.9, haze);
-    starfield(u * 1.7 + face, v * 1.7, f)
+    // Neighbouring faces hold different stars, so fade them out at the seam
+    // rather than slice one in half.
+    let seam = smoothstep(1.0, 0.95, abs(u).max(abs(v)));
+    starfield(u * 1.7 + face, v * 1.7, f) * seam
         + blend(v3(0.05, 0.03, 0.14), v3(0.16, 0.05, 0.1), haze) * glow
 }
 
@@ -470,6 +474,10 @@ fn singularity(nx: f32, ny: f32, f: &Frame) -> V3 {
     let bend = -1.5 * dot(h, h);
     let mut light = BLACK;
     let mut clear = 1.0_f32;
+    let mut crossings = 0;
+    // Light that has looped the hole forms a ring thinner than a pixel at the
+    // lower tiers, where it would break into dots. Fade it as it gets there.
+    let loop_gain = clamp(0.0056 / f.pixel, 0.0, 1.0);
 
     for _ in 0..90 {
         let r2 = dot(p, p);
@@ -480,6 +488,7 @@ fn singularity(nx: f32, ny: f32, f: &Frame) -> V3 {
         }
         // Outbound past the disk nothing is left to hit and little to bend.
         if r > DISK_OUTER && dot(p, v) > 0.0 {
+            v = v + remaining_bend(p, v, bend);
             break;
         }
 
@@ -490,7 +499,13 @@ fn singularity(nx: f32, ny: f32, f: &Frame) -> V3 {
         if (p.y > 0.0) != (next.y > 0.0) {
             let hit = p + (next - p) * (p.y / (p.y - next.y));
             let (glow, opacity) = accretion(hit, v, f);
-            light = light + glow * clear;
+            crossings += 1;
+            let gain = if crossings > 2 {
+                loop_gain * loop_gain * loop_gain
+            } else {
+                1.0
+            };
+            light = light + glow * (clear * gain);
             clear *= 1.0 - opacity;
 
             if clear < 0.02 {
@@ -502,6 +517,21 @@ fn singularity(nx: f32, ny: f32, f: &Frame) -> V3 {
     }
 
     light + sky(normalize(v), f) * clear
+}
+
+/// The bending a ray leaving `p` along `v` has yet to go through: the integral
+/// of `bend * p / r^5` along the straight line out to infinity.
+///
+/// Rays stop at whichever step first clears the disk, so without this two
+/// neighbouring pixels could stop a step apart and slice a star between them.
+fn remaining_bend(p: V3, v: V3, bend: f32) -> V3 {
+    let r = libm::sqrtf(dot(p, p));
+    let heading = normalize(v);
+    let along = dot(p, heading);
+    let u = along / r;
+    let across = (2.0 + u) / (3.0 * r * r * r * r * (1.0 + u) * (1.0 + u));
+    let forward = 1.0 / (3.0 * r * r * r);
+    ((p - heading * along) * across + heading * forward) * bend
 }
 
 /// Emission and opacity of the accretion disk where a ray crosses it.
@@ -690,54 +720,67 @@ fn titan(nx: f32, ny: f32, f: &Frame) -> V3 {
     // Field coordinates grow downward; the scene is built with up positive.
     let x = nx;
     let y = -ny;
-    let d2 = x * x + y * y;
-    let on_planet = d2 < RADIUS * RADIUS;
-    let depth = if on_planet {
-        libm::sqrtf(RADIUS * RADIUS - d2)
-    } else {
-        0.0
-    };
+    let distance = libm::sqrtf(x * x + y * y);
+    // How much of this pixel the disc covers. Only the limb is in between, and
+    // only there are both sides worked out and mixed.
+    let coverage = clamp((RADIUS - distance) / f.pixel + 0.5, 0.0, 1.0);
 
     let n = f.ring_normal;
     let plane_z = -(n.x * x + n.y * y) / n.z;
     let ring_point = v3(x, y, plane_z);
     let ring_r = libm::sqrtf(dot(ring_point, ring_point)) / RADIUS;
     let density = ring_density(ring_r, f);
-    let ring_in_front = !on_planet || plane_z > depth;
-
-    let base = if on_planet {
-        planet_surface(v3(x, y, depth), RADIUS, f)
-    } else {
-        // Air glow just past the limb, only on the lit side.
-        let rim = libm::sqrtf(d2) - RADIUS;
-        let facing = clamp(
-            (x * f.light.x + y * f.light.y) / (rim + RADIUS) + 0.35,
-            0.0,
-            1.0,
-        );
-        starfield(nx, ny, f) + v3(0.4, 0.62, 1.0) * (exp_neg(rim * 34.0) * facing * 0.55)
+    let over = |base: V3| {
+        if density > 0.0 {
+            blend(
+                base,
+                ring_ice(ring_point, ring_r, density, RADIUS, f),
+                density * 0.92,
+            )
+        } else {
+            base
+        }
     };
 
-    if density <= 0.0 || !ring_in_front {
-        return base;
+    let sky = if coverage < 1.0 {
+        // Air glow just past the limb, only on the lit side.
+        let rim = (distance - RADIUS).max(0.0);
+        let facing = clamp((x * f.light.x + y * f.light.y) / distance + 0.35, 0.0, 1.0);
+        over(starfield(nx, ny, f) + v3(0.4, 0.62, 1.0) * (exp_neg(rim * 34.0) * facing * 0.55))
+    } else {
+        BLACK
+    };
+
+    if coverage <= 0.0 {
+        return sky;
     }
 
-    // Is the planet between this ring particle and the sun?
-    let along = dot(ring_point, f.light);
-    let miss = ring_point - f.light * along;
+    let depth = libm::sqrtf((RADIUS * RADIUS - distance * distance).max(0.0));
+    let surface = planet_surface(v3(x, y, depth), RADIUS, f);
+    let planet = if plane_z > depth {
+        over(surface)
+    } else {
+        surface
+    };
+    blend(sky, planet, coverage)
+}
+
+/// Light from the rings at a point, dark where the planet blocks the sun.
+fn ring_ice(point: V3, r: f32, density: f32, planet: f32, f: &Frame) -> V3 {
+    let along = dot(point, f.light);
+    let miss = point - f.light * along;
     let gap = libm::sqrtf(dot(miss, miss));
     let lit = if along < 0.0 {
-        smoothstep(RADIUS * 0.97, RADIUS * 1.05, gap)
+        smoothstep(planet * 0.97, planet * 1.05, gap)
     } else {
         1.0
     };
     let hue = blend(
         v3(0.95, 0.78, 0.56),
         v3(0.7, 0.74, 0.86),
-        value_noise(ring_r * 9.0, 2.5, f.seed ^ 0x72),
+        value_noise(r * 9.0, 2.5, f.seed ^ 0x72),
     );
-    let ice = hue * ((0.03 + lit * 0.95) * (0.45 + density * 0.75));
-    blend(base, ice, density * 0.92)
+    hue * ((0.03 + lit * 0.95) * (0.45 + density * 0.75))
 }
 
 /// Opacity of the rings at `r` planet radii: fine ringlets with a clean gap.
@@ -967,6 +1010,23 @@ mod tests {
         let mut frame = vec![0; state.width * state.height * CHANNELS];
         let sum = render_rows(&mut frame, t, state, 0, state.height, 0);
         (frame, sum)
+    }
+
+    #[test]
+    fn remaining_bend_matches_stepping_the_ray_out() {
+        let p = v3(6.0, 3.0, 7.0);
+        let v = normalize(v3(0.9, -0.1, 0.5));
+        let mut stepped = BLACK;
+        let mut t = 0.0_f32;
+        while t < 400.0 {
+            let dt = 0.002 + t * 0.002;
+            let at = p + v * (t + dt * 0.5);
+            let r = dot(at, at).sqrt();
+            stepped = stepped + at * (-50.0 * dt / r.powi(5));
+            t += dt;
+        }
+        let miss = remaining_bend(p, v, -50.0) - stepped;
+        assert!(dot(miss, miss).sqrt() < 1e-4);
     }
 
     #[test]

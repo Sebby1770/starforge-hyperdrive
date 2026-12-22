@@ -1,17 +1,19 @@
 import { describe, expect, it } from "vitest";
+import { STRIP_CAPACITY_BYTES, type EngineParams } from "../engine";
 import {
   MAX_POOL_WORKERS,
   RenderPool,
+  bandCountFor,
   bandRanges,
   poolSizeFor,
-  type EngineParams,
   type PoolWorker,
   type WorkerReply,
   type WorkerRequest
 } from "../render-pool";
 
 const PARAMS: EngineParams = {
-  scale: 2,
+  width: 320,
+  height: 196,
   mode: 0,
   intensity: 0.76,
   hue: 0,
@@ -62,10 +64,9 @@ class FakeWorker implements PoolWorker {
         return;
       }
 
-      const scale = message.params.scale;
-      const width = 160 * scale;
-      const height = this.behaviour === "wrong-size" ? 98 * scale + 2 : 98 * scale;
-      const bytes = new Uint8Array((message.y1 - message.y0) * width * 4);
+      const width = message.params.width;
+      const extra = this.behaviour === "wrong-size" ? 4 : 0;
+      const bytes = new Uint8Array((message.y1 - message.y0) * width * 4 + extra);
       for (let y = message.y0; y < message.y1; y += 1) {
         bytes.fill(y % 251, (y - message.y0) * width * 4, (y - message.y0 + 1) * width * 4);
       }
@@ -74,8 +75,6 @@ class FakeWorker implements PoolWorker {
         id: message.id,
         y0: message.y0,
         y1: message.y1,
-        width,
-        height,
         sum: (message.y1 - message.y0) * width,
         bytes: bytes.buffer
       });
@@ -172,31 +171,44 @@ describe("RenderPool", () => {
     expect(frame.flux).toBeCloseTo(1, 10);
   });
 
-  it("sends every worker the complete engine state and one distinct band", async () => {
+  it("sends every worker the complete engine state and covers each row once", async () => {
     const { pool, workers } = await poolOf([1, 1, 1, 1]);
     await pool!.render({ ...PARAMS, mode: 7, seed: 42, hue: 0.25, pointerDown: true });
 
-    const renders = workers.map((worker) => worker.requests.find((r) => r.type === "render"));
-    renders.forEach((request) => {
-      expect(request?.type).toBe("render");
-      if (request?.type !== "render") return;
-      expect(request.params).toMatchObject({ mode: 7, seed: 42, hue: 0.25, pointerDown: true });
+    const renders = workers.flatMap((worker) => {
+      const mine = worker.requests.filter((request) => request.type === "render");
+      expect(mine.length).toBeGreaterThan(0);
+      return mine;
     });
+    const rows: number[] = [];
 
-    const bands = renders.map((r) => (r?.type === "render" ? [r.y0, r.y1] : null));
-    expect(new Set(bands.map((b) => JSON.stringify(b))).size).toBe(workers.length);
+    for (const request of renders) {
+      expect(request.params).toMatchObject({ mode: 7, seed: 42, hue: 0.25, pointerDown: true });
+      for (let y = request.y0; y < request.y1; y += 1) rows.push(y);
+    }
+
+    expect(rows.sort((a, b) => a - b)).toEqual(Array.from({ length: 196 }, (_, y) => y));
+  });
+
+  it("hands more bands to workers that finish sooner", async () => {
+    const { pool, workers } = await poolOf([60, 1]);
+    await pool!.render(PARAMS);
+    const [slow, quick] = workers.map(
+      (worker) => worker.requests.filter((request) => request.type === "render").length
+    );
+    expect(quick).toBeGreaterThan(slow);
   });
 
   it("serialises frames so a second render cannot overwrite the first's pixels mid-use", async () => {
     const { pool } = await poolOf([10, 10]);
     const order: string[] = [];
 
-    const first = pool!.render({ ...PARAMS, scale: 2 }).then((frame) => {
+    const first = pool!.render(PARAMS).then((frame) => {
       order.push(`first:${frame.height}`);
       // Consumed synchronously, as the contract requires.
       return frame.pixels[0];
     });
-    const second = pool!.render({ ...PARAMS, scale: 3 }).then((frame) => {
+    const second = pool!.render({ ...PARAMS, width: 480, height: 294 }).then((frame) => {
       order.push(`second:${frame.height}`);
     });
 
@@ -204,10 +216,19 @@ describe("RenderPool", () => {
     expect(order).toEqual(["first:196", "second:294"]);
   });
 
-  it("clamps the scale the same way the engine does", async () => {
+  it("cuts large stills into strips the engine can hold", async () => {
+    expect(bandCountFor(320, 196, 8)).toBe(24);
+    for (const [width, height] of [[3840, 2160], [1440, 3120], [8192, 8192]]) {
+      const tallest = Math.max(
+        ...bandRanges(height, bandCountFor(width, height, 2)).map(([y0, y1]) => y1 - y0)
+      );
+      expect(tallest * width * 4).toBeLessThanOrEqual(STRIP_CAPACITY_BYTES);
+    }
+
     const { pool } = await poolOf([1, 1]);
-    expect((await pool!.render({ ...PARAMS, scale: 99 })).height).toBe(98 * 8);
-    expect((await pool!.render({ ...PARAMS, scale: 0 })).height).toBe(98 * 2);
+    const frame = await pool!.render({ ...PARAMS, width: 1440, height: 3120 });
+    expect(frame.pixels.length).toBe(1440 * 3120 * 4);
+    expect(frame.pixels[3000 * 1440 * 4]).toBe(3000 % 251);
   });
 
   it("rejects the frame when any worker reports a render error", async () => {
@@ -224,12 +245,12 @@ describe("RenderPool", () => {
     const { pool } = await poolOf([1, 1], "wrong-size");
     await expect(pool!.render(PARAMS)).rejects.toThrow();
     // A failed frame must not wedge the serial chain.
-    await expect(pool!.render(PARAMS)).rejects.toThrow("disagreed");
+    await expect(pool!.render(PARAMS)).rejects.toThrow("wrong size");
   });
 
-  it("rejects a frame whose workers disagree on its size", async () => {
+  it("rejects a band of the wrong size", async () => {
     const { pool } = await poolOf([1, 1], "wrong-size");
-    await expect(pool!.render(PARAMS)).rejects.toThrow("disagreed");
+    await expect(pool!.render(PARAMS)).rejects.toThrow("wrong size");
   });
 
   it("rejects pending and future frames once disposed", async () => {

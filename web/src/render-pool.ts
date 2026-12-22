@@ -8,33 +8,17 @@
  * the main thread compiles the module once and hands the compiled module to
  * every worker, so the bytes are fetched and validated a single time.
  *
+ * There are more bands than workers, handed out as each worker comes free. Rows
+ * are not equally expensive (a black hole costs far more than the sky above it),
+ * and one fixed band each would leave most workers waiting for the unlucky one.
+ *
  * Frames are serialised: a render does not start until the previous one has
  * resolved. That keeps one reusable output buffer safe, and it means a caller
  * that consumes `pixels` synchronously inside its `then` never sees them change
  * underneath it. Callers that need the pixels later must copy them.
  */
 
-export type EngineParams = {
-  scale: number;
-  mode: number;
-  /** Engine-space intensity (the UI percentage divided by 100). */
-  intensity: number;
-  /** Engine-space hue in turns (the UI degrees divided by 360). */
-  hue: number;
-  seed: number;
-  pointerX: number;
-  pointerY: number;
-  pointerDown: boolean;
-  elapsedMs: number;
-};
-
-export type PoolFrame = {
-  pixels: Uint8ClampedArray;
-  width: number;
-  height: number;
-  /** Mean per-pixel exposure, matching the engine's own `flux()`. */
-  flux: number;
-};
+import { STRIP_CAPACITY_BYTES, type EngineParams, type RenderedFrame } from "./engine";
 
 export type WorkerRequest =
   | { type: "init"; module: WebAssembly.Module }
@@ -48,8 +32,6 @@ export type WorkerReply =
       id: number;
       y0: number;
       y1: number;
-      width: number;
-      height: number;
       sum: number;
       bytes: ArrayBuffer;
     }
@@ -65,6 +47,15 @@ export type PoolWorker = {
 
 /** Ceiling on pool size; beyond this the per-band copy starts to dominate. */
 export const MAX_POOL_WORKERS = 8;
+
+/** Bands handed out per worker per frame. */
+const BANDS_PER_WORKER = 3;
+
+/** Bands to cut a frame into: enough to balance, and small enough to fit. */
+export function bandCountFor(width: number, height: number, workers: number): number {
+  const rowsPerStrip = Math.max(1, Math.floor(STRIP_CAPACITY_BYTES / (width * 4)));
+  return Math.max(workers * BANDS_PER_WORKER, Math.ceil(height / rowsPerStrip));
+}
 
 /**
  * Split `[0, height)` into at most `bands` contiguous, non-overlapping, non-empty
@@ -108,7 +99,7 @@ export class RenderPool {
   private chain: Promise<unknown> = Promise.resolve();
   private buffer = new Uint8ClampedArray(0);
   private disposed = false;
-  private readonly handlers = new Map<number, (reply: WorkerReply) => void>();
+  private readonly handlers = new Map<number, (reply: WorkerReply, worker?: PoolWorker) => void>();
 
   private constructor(workers: PoolWorker[]) {
     this.workers = workers;
@@ -119,7 +110,7 @@ export class RenderPool {
         const reply = event.data;
 
         if (reply.type === "band" || reply.type === "band-error") {
-          this.handlers.get(reply.id)?.(reply);
+          this.handlers.get(reply.id)?.(reply, worker);
         }
       };
     }
@@ -160,7 +151,7 @@ export class RenderPool {
   }
 
   /** Render one frame. Frames run strictly one after another. */
-  render(params: EngineParams): Promise<PoolFrame> {
+  render(params: EngineParams): Promise<RenderedFrame> {
     const run = () => this.renderNow(params);
     const result = this.chain.then(run, run);
     this.chain = result.catch(() => undefined);
@@ -183,38 +174,52 @@ export class RenderPool {
     this.handlers.clear();
   }
 
-  private renderNow(params: EngineParams): Promise<PoolFrame> {
+  private renderNow(params: EngineParams): Promise<RenderedFrame> {
     if (this.disposed) {
       return Promise.reject(new Error("Render pool disposed."));
     }
 
-    return new Promise<PoolFrame>((resolve, reject) => {
+    return new Promise<RenderedFrame>((resolve, reject) => {
       const id = this.nextId;
       this.nextId += 1;
 
-      // The engine clamps the scale itself; band against the height it will
-      // actually use, which every reply then confirms.
-      const scale = Math.min(8, Math.max(2, Math.round(params.scale)));
-      const expectedHeight = 98 * scale;
-      const bands = bandRanges(expectedHeight, this.workers.length);
+      const { width, height } = params;
+      const bands = bandRanges(height, bandCountFor(width, height, this.workers.length));
+      const length = width * height * 4;
+      let next = 0;
       let remaining = bands.length;
       let fluxSum = 0;
-      let frameWidth = 0;
 
-      const settle = (error?: Error) => {
+      if (this.buffer.length !== length) {
+        this.buffer = new Uint8ClampedArray(length);
+      }
+
+      const finish = (error?: Error) => {
         this.handlers.delete(id);
+
         for (const worker of this.workers) {
           worker.onerror = null;
         }
 
         if (error) {
           reject(error);
+        } else {
+          resolve({ pixels: this.buffer, width, height, flux: fluxSum / (width * height) });
         }
       };
 
-      this.handlers.set(id, (reply) => {
+      const dispatch = (worker: PoolWorker) => {
+        const band = bands[next];
+
+        if (band) {
+          next += 1;
+          worker.postMessage({ type: "render", id, params, y0: band[0], y1: band[1] });
+        }
+      };
+
+      this.handlers.set(id, (reply, worker) => {
         if (reply.type === "band-error") {
-          settle(new Error(reply.error));
+          finish(new Error(reply.error));
           return;
         }
 
@@ -222,40 +227,27 @@ export class RenderPool {
           return;
         }
 
-        if (reply.height !== expectedHeight || (frameWidth && reply.width !== frameWidth)) {
-          settle(new Error("Render workers disagreed on the frame size."));
+        if (reply.bytes.byteLength !== (reply.y1 - reply.y0) * width * 4) {
+          finish(new Error("A render worker returned a band of the wrong size."));
           return;
         }
 
-        frameWidth = reply.width;
-        const length = reply.width * reply.height * 4;
-
-        if (this.buffer.length !== length) {
-          this.buffer = new Uint8ClampedArray(length);
-        }
-
-        this.buffer.set(new Uint8Array(reply.bytes), reply.y0 * reply.width * 4);
+        this.buffer.set(new Uint8Array(reply.bytes), reply.y0 * width * 4);
         fluxSum += reply.sum;
         remaining -= 1;
 
         if (remaining === 0) {
-          settle();
-          resolve({
-            pixels: this.buffer,
-            width: frameWidth,
-            height: expectedHeight,
-            flux: fluxSum / (frameWidth * expectedHeight)
-          });
+          finish();
+        } else if (worker) {
+          dispatch(worker);
         }
       });
 
       for (const worker of this.workers) {
-        worker.onerror = () => settle(new Error("A render worker crashed."));
+        worker.onerror = () => finish(new Error("A render worker crashed."));
       }
 
-      bands.forEach(([y0, y1], index) => {
-        this.workers[index].postMessage({ type: "render", id, params: { ...params, scale }, y0, y1 });
-      });
+      this.workers.forEach(dispatch);
     });
   }
 }

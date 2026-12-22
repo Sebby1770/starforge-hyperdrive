@@ -2,6 +2,43 @@
 
 All notable changes to **starforge-hyperdrive** are documented here.
 
+## 1.0.0 - 2026-12-23
+
+### Added
+
+- Eight deep-space scenes: Hyperdrive, Singularity, Galaxy, Supernova, Julia,
+  Titan, Shard and Horizon.
+- WebGL2 finishing: bicubic enlargement, bloom with a Glow control, colour grade,
+  dithering, and a crossfade between scenes.
+- Sound that drives the picture, from a track or the microphone, and a synth in
+  place of the old drive tone.
+- Image sizes up to 4K, phone and square; video recording; a vault; undo; a tour;
+  eight more presets.
+- Links copied while paused reopen the exact frame, pointer included.
+- Engine exports `set_frame`, `render_strip` and `max_strip_rows` for frames of
+  any size up to 8192 on a side.
+
+### Changed
+
+- New interface: a scene strip along the bottom and one Controls panel, so the
+  picture fills the window.
+- A paused picture stays put unless you drag it.
+- Development needs Node.js 22.12 or newer.
+
+### Fixed
+
+- The picture was drawn upside down with WebGL2, and pointer steering with it.
+- Playback ran at 30 fps on 60 Hz displays.
+- Saved images were missing the on-screen colour grade.
+- A lost graphics context left the canvas blank until a reload.
+- High-severity advisories in development dependencies.
+
+### Compatibility
+
+Old links still open, and the classic modes' engine pixels are bit-identical to
+0.5.0. On screen they now appear the right way up and with a little glow; set
+Glow to 0 to remove it.
+
 ## 0.5.0 - 2026-10-01
 
 ### Added
