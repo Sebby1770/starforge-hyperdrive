@@ -1,8 +1,8 @@
 import "./styles.css";
 import { initIdleFade, initUiChrome } from "./effects";
 import { renderWhole, type Engine, type EngineParams, type RenderedFrame } from "./engine";
+import { Governor } from "./governor";
 import {
-  ADAPTIVE_SCALES,
   EXPORT_FORMATS,
   MAX_GLOW,
   MAX_HUE,
@@ -22,10 +22,10 @@ import {
   TILE_WIDTH,
   TIER_SCALES,
   boundedInteger,
+  embedMarkup,
   exportFormat,
   instrumentSearchParams,
   neighbourMode,
-  nextAdaptiveScale,
   normaliseState,
   heldPointer,
   heldSearchParams,
@@ -58,11 +58,6 @@ const MIN_FRAME_MS = 1000 / 60 - 3;
 /** Engine cost automatic quality aims for on the main thread, and on the pool. */
 const MAIN_BUDGET_MS = 11;
 const POOL_BUDGET_MS = (1000 / 60) * 0.8;
-
-/** Frames measured before automatic quality may move. */
-const ADAPTIVE_SAMPLES = 30;
-/** The same, when frames are so late that waiting would be felt. */
-const ADAPTIVE_SAMPLES_LATE = 6;
 
 /**
  * Tiers for a held frame, which has no frame rate to protect: only the wait
@@ -126,10 +121,8 @@ let pointer = {
 let pulse: Pulse = { bass: 0, level: 0 };
 const undoStack: InstrumentState[] = [];
 
-/** Tier playback has settled on, kept while a held frame borrows a finer one. */
-let playbackScale: number = ADAPTIVE_SCALES[0];
-let engineMs = 0;
-let engineSamples = 0;
+/** Its tier is kept while a held frame borrows a finer one. */
+let governor = new Governor();
 let metrics: RenderMetrics = { uploadMs: 0, drawMs: 0 };
 let lastFlux = 0;
 let framesShown = 0;
@@ -226,7 +219,7 @@ async function startPool() {
       }) as unknown as PoolWorker
   );
   meters.backend.textContent = backendLabel();
-  resetMeasurements();
+  governor.reset();
   paint();
 }
 
@@ -351,7 +344,7 @@ function currentScale(): number {
   }
 
   if (isPlaying) {
-    return playbackScale;
+    return governor.scale;
   }
 
   return pool && engine.lane_width() > 1 ? STILL_SCALE_FAST : STILL_SCALE;
@@ -364,7 +357,7 @@ function paint() {
   if (!pool) {
     const started = performance.now();
     const frame = renderWhole(engine, params);
-    measure(performance.now() - started);
+    governor.measure(performance.now() - started);
     show(frame, look);
     return;
   }
@@ -384,7 +377,7 @@ function paint() {
   pool
     .render(params)
     .then((frame) => {
-      measure(performance.now() - started);
+      governor.measure(performance.now() - started);
       show(frame, look);
     })
     .catch(() => {
@@ -429,35 +422,8 @@ function abandonPool() {
     pool.dispose();
     pool = null;
     meters.backend.textContent = backendLabel();
-    resetMeasurements();
+    governor.reset();
     say("Parallel rendering stopped, so frames now render on one thread.", true);
-  }
-}
-
-function measure(ms: number) {
-  engineMs = engineMs === 0 ? ms : engineMs * 0.85 + ms * 0.15;
-  engineSamples += 1;
-}
-
-function resetMeasurements() {
-  engineMs = 0;
-  engineSamples = 0;
-}
-
-function adaptQuality() {
-  const budget = pool ? POOL_BUDGET_MS : MAIN_BUDGET_MS;
-  const needed = engineMs > budget * 1.6 ? ADAPTIVE_SAMPLES_LATE : ADAPTIVE_SAMPLES;
-
-  if (state.quality !== "auto" || engineSamples < needed) {
-    return;
-  }
-
-  const next = nextAdaptiveScale(playbackScale, engineMs, budget);
-  engineSamples = 0;
-
-  if (next !== playbackScale) {
-    playbackScale = next;
-    resetMeasurements();
   }
 }
 
@@ -482,7 +448,10 @@ function tick(now: number) {
     clock += Math.min(delta, 100) * (state.speed / 100) * (1 + pulse.bass * 1.4);
     lastFrameAt = now;
     paint();
-    adaptQuality();
+
+    if (state.quality === "auto") {
+      governor.adapt(pool ? POOL_BUDGET_MS : MAIN_BUDGET_MS);
+    }
   }
 
   if (now - lastMeterAt > 500) {
@@ -498,7 +467,7 @@ function tick(now: number) {
 function updateMeters() {
   sound.follow(lastFlux, state.seed);
   meters.flux.textContent = `${Math.round((lastFlux / 1.6) * 100)}%`;
-  meters.frame.textContent = `${(engineMs + metrics.uploadMs + metrics.drawMs).toFixed(1)} ms`;
+  meters.frame.textContent = `${(governor.frameMs + metrics.uploadMs + metrics.drawMs).toFixed(1)} ms`;
 }
 
 /** Cover the window, and give the GPU pass real display pixels to draw into. */
@@ -534,12 +503,13 @@ function readLinkedState(): InstrumentState {
 /** Link to this composition, and to this exact moment when it is held. */
 function link(): string {
   const url = new URL(window.location.href);
-  const params = isPlaying
-    ? instrumentSearchParams(state)
-    : heldSearchParams(state, clock, pointer);
-  url.search = params.toString();
+  url.search = linkParams().toString();
   url.hash = "";
   return url.toString();
+}
+
+function linkParams(): URLSearchParams {
+  return isPlaying ? instrumentSearchParams(state) : heldSearchParams(state, clock, pointer);
 }
 
 function writeLink() {
@@ -558,7 +528,7 @@ function update(next: InstrumentState, message?: string) {
 
   if (state.mode !== previous.mode || state.quality !== previous.quality) {
     // Scenes differ widely in cost, so old measurements say nothing.
-    resetMeasurements();
+    governor.reset();
   }
 
   syncControls();
@@ -675,7 +645,7 @@ function setPlaying(next: boolean, message?: string) {
 
   isPlaying = next;
   pulse = { bass: 0, level: 0 };
-  resetMeasurements();
+  governor.reset();
 
   if (isPlaying) {
     startAnimation();
@@ -782,6 +752,17 @@ async function copyLink() {
   } catch {
     writeLink();
     say("The link could not be copied. It is in the address bar.", true);
+  }
+}
+
+async function copyEmbed() {
+  const script = new URL("starforge-field.js", document.baseURI).href;
+
+  try {
+    await navigator.clipboard.writeText(embedMarkup(script, linkParams()));
+    say("Embed code copied. Paste it into any web page.");
+  } catch {
+    say("The embed code could not be copied.", true);
   }
 }
 
@@ -976,7 +957,7 @@ function listen() {
 
   seedInput.addEventListener("change", applySeed);
   qualitySelect.addEventListener("change", () => {
-    playbackScale = ADAPTIVE_SCALES[0];
+    governor = new Governor();
     update({ ...state, quality: qualitySelect.value as QualityTier });
   });
 
@@ -992,6 +973,7 @@ function listen() {
     "#export-png": () => void exportImage(),
     "#record": () => void toggleRecording(),
     "#copy-link": () => void copyLink(),
+    "#copy-embed": () => void copyEmbed(),
     "#keep": keep
   };
 

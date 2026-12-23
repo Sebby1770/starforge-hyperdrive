@@ -7,7 +7,7 @@
     "build:wasm": "../scripts/build-wasm.sh",
     "dev": "npm run build:wasm && vite --host 127.0.0.1",
     "dev:vite": "vite --host 127.0.0.1",
-    "build": "npm run build:wasm && tsc --noEmit && vite build",
+    "build": "npm run build:wasm && tsc --noEmit && vite build && vite build --config vite.field.config.ts",
     "verify:wasm": "node ../scripts/verify-wasm.mjs starforge_hyperdrive.wasm && node ../scripts/verify-wasm.mjs starforge_hyperdrive_simd.wasm && node ../scripts/compare-builds.mjs",
     "verify:keyboard": "node ../scripts/verify-keyboard.mjs",
     "test": "npm run build && npm run test:unit && npm run verify:wasm && npm run verify:keyboard",

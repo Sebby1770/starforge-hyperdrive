@@ -29,7 +29,9 @@ import {
   normaliseQuality,
   normaliseState,
   parseInstrumentState,
-  resolutionForScale
+  resolutionForScale,
+  embedMarkup,
+  resolutionForBox
 } from "../instrument-state";
 
 describe("boundedInteger", () => {
@@ -297,5 +299,30 @@ describe("export formats", () => {
   it("falls back to the first for an unknown id", () => {
     expect(exportFormat("4k").width).toBe(3840);
     expect(exportFormat("imax")).toBe(EXPORT_FORMATS[0]);
+  });
+});
+
+describe("resolutionForBox", () => {
+  it("spends a tier's pixels in the shape of the box", () => {
+    const { width, height } = resolutionForBox(1200, 300, 4, 2);
+    expect(width / height).toBeCloseTo(4, 1);
+    expect(width * height).toBeGreaterThan(640 * 392 * 0.98);
+    expect(width * height).toBeLessThan(640 * 392 * 1.02);
+  });
+
+  it("never renders finer than the screen, or nothing at all", () => {
+    expect(resolutionForBox(200, 100, 12, 1)).toEqual({ width: 200, height: 100 });
+    expect(resolutionForBox(4000, 1, 2, 1).height).toBe(1);
+  });
+});
+
+describe("embedMarkup", () => {
+  it("carries the link's parameters over as attributes", () => {
+    const link = instrumentSearchParams({ ...DEFAULT_STATE, mode: 17, seed: 12, hue: 40 });
+    const markup = embedMarkup("https://example.com/starforge-field.js", link);
+    expect(markup).toContain('<script type="module" src="https://example.com/starforge-field.js"></script>');
+    expect(markup).toContain('mode="titan"');
+    expect(markup).toContain('seed="12"');
+    expect(markup).toContain('hue="40"');
   });
 });

@@ -302,6 +302,13 @@ export function exportFormat(id: string): ExportFormat {
   return EXPORT_FORMATS.find((format) => format.id === id) ?? EXPORT_FORMATS[0];
 }
 
+/** Markup that puts a linked composition on any page. See `field-element.ts`. */
+export function embedMarkup(script: string, link: URLSearchParams): string {
+  const attributes = [...link].map(([name, value]) => ` ${name}="${value}"`).join("");
+  return `<script type="module" src="${script}"></script>
+<starforge-field${attributes} style="height: 60vh"></starforge-field>`;
+}
+
 /**
  * Curated starting points.
  *
@@ -339,6 +346,19 @@ export const PRESETS: ReadonlyArray<{
 /** Pixel dimensions the engine renders at for a given scale. */
 export function resolutionForScale(scale: number) {
   return { width: TILE_WIDTH * scale, height: TILE_HEIGHT * scale };
+}
+
+/**
+ * A tier's worth of pixels in the shape of a box, but never finer than the
+ * screen can show.
+ */
+export function resolutionForBox(width: number, height: number, scale: number, density: number) {
+  const tier = resolutionForScale(scale);
+  const ratio = Math.min(Math.sqrt((tier.width * tier.height) / (width * height)), density);
+  return {
+    width: Math.max(1, Math.round(width * ratio)),
+    height: Math.max(1, Math.round(height * ratio))
+  };
 }
 
 /**
