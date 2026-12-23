@@ -27,6 +27,7 @@ function fakeEngine() {
   const engine: Engine = {
     memory,
     mode_count: () => 20,
+    lane_width: () => 4,
     framebuffer_ptr: () => 64,
     max_strip_rows: () => Math.floor(STRIP_CAPACITY_BYTES / (width * 4)),
     set_frame: (w) => {

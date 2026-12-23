@@ -1,36 +1,55 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# Builds the engine twice from the same source: with SIMD, which nearly every
+# browser can run, and without, for the rest. The page picks one at load time.
+
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-WASM_OUT="$ROOT_DIR/target/wasm32-unknown-unknown/release/starforge_hyperdrive.wasm"
-PUBLIC_OUT="$ROOT_DIR/web/public/starforge_hyperdrive.wasm"
+OUT_DIR="$ROOT_DIR/web/src/wasm"
+RUSTC_FLAGS="${RUSTFLAGS:-}"
 
-mkdir -p "$(dirname "$PUBLIC_OUT")"
+# rustc emits these features by default; wasm-opt has to be told to expect them.
+OPT_FLAGS=(
+  -Oz
+  --enable-nontrapping-float-to-int
+  --enable-sign-ext
+  --enable-mutable-globals
+  --enable-bulk-memory
+)
 
-cargo build \
-  --locked \
-  --manifest-path "$ROOT_DIR/Cargo.toml" \
-  --release \
-  --target wasm32-unknown-unknown
+# build <output name> <target dir> <extra rustc flags> [extra wasm-opt flags]
+build() {
+  local out="$OUT_DIR/$1" target_dir="$2" rustflags="$3"
+  shift 3
 
-mkdir -p "$(dirname "$PUBLIC_OUT")"
+  RUSTFLAGS="$RUSTC_FLAGS $rustflags" cargo build \
+    --locked \
+    --manifest-path "$ROOT_DIR/Cargo.toml" \
+    --release \
+    --target wasm32-unknown-unknown \
+    --target-dir "$target_dir"
 
-if command -v wasm-opt >/dev/null 2>&1; then
-  # rustc emits saturating float-to-int, sign extension, and bulk memory.
-  # Default wasm-opt validates MVP only, which rejects that module.
-  if wasm-opt -Oz \
-    --enable-nontrapping-float-to-int \
-    --enable-sign-ext \
-    --enable-mutable-globals \
-    --enable-bulk-memory \
-    "$WASM_OUT" \
-    -o "$PUBLIC_OUT"; then
-    printf 'Built and optimized %s\n' "$PUBLIC_OUT"
+  local built="$target_dir/wasm32-unknown-unknown/release/starforge_hyperdrive.wasm"
+
+  if ! command -v wasm-opt >/dev/null 2>&1; then
+    cp "$built" "$out"
+    printf 'Built %s (install binaryen for wasm-opt)\n' "$out"
+  elif wasm-opt "${OPT_FLAGS[@]}" "$@" "$built" -o "$out"; then
+    printf 'Built and optimized %s\n' "$out"
   else
-    cp "$WASM_OUT" "$PUBLIC_OUT"
-    printf 'wasm-opt rejected the module; copied unoptimized %s\n' "$PUBLIC_OUT"
+    cp "$built" "$out"
+    printf 'wasm-opt rejected the module; copied unoptimized %s\n' "$out"
   fi
-else
-  cp "$WASM_OUT" "$PUBLIC_OUT"
-  printf 'Built %s (install binaryen for wasm-opt)\n' "$PUBLIC_OUT"
-fi
+}
+
+mkdir -p "$OUT_DIR"
+
+# Separate target directories, so neither build discards the other's cache.
+build starforge_hyperdrive.wasm "$ROOT_DIR/target" "" &
+baseline=$!
+build starforge_hyperdrive_simd.wasm "$ROOT_DIR/target/simd" \
+  "-C target-feature=+simd128" --enable-simd &
+simd=$!
+
+wait "$baseline"
+wait "$simd"

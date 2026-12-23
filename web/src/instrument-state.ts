@@ -81,7 +81,7 @@ export type ModeName = (typeof MODES)[number];
  * `auto` carries no scale of its own: the runtime picks a tier from measured
  * frame time and re-evaluates as conditions change.
  */
-export const QUALITY_TIERS = ["auto", "draft", "standard", "high", "ultra"] as const;
+export const QUALITY_TIERS = ["auto", "draft", "standard", "high", "ultra", "max"] as const;
 
 export type QualityTier = (typeof QUALITY_TIERS)[number];
 
@@ -89,11 +89,12 @@ export const TIER_SCALES: Record<Exclude<QualityTier, "auto">, number> = {
   draft: 2,
   standard: 3,
   high: 4,
-  ultra: 6
+  ultra: 6,
+  max: 12
 };
 
 /** Scales the adaptive controller is allowed to choose between. */
-export const ADAPTIVE_SCALES = [2, 3, 4, 6] as const;
+export const ADAPTIVE_SCALES = [2, 3, 4, 6, 8, 12] as const;
 
 export const TILE_WIDTH = 160;
 export const TILE_HEIGHT = 98;

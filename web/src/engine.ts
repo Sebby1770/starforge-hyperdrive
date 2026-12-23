@@ -32,6 +32,8 @@ export type RenderedFrame = {
 export type Engine = {
   memory: WebAssembly.Memory;
   mode_count: () => number;
+  /** Pixels shaded at once: 4 with SIMD, 1 without. */
+  lane_width: () => number;
   framebuffer_ptr: () => number;
   max_strip_rows: () => number;
   set_frame: (width: number, height: number) => void;
@@ -45,6 +47,7 @@ export type Engine = {
 
 const REQUIRED_FUNCTIONS: Array<keyof Omit<Engine, "memory">> = [
   "mode_count",
+  "lane_width",
   "framebuffer_ptr",
   "max_strip_rows",
   "set_frame",

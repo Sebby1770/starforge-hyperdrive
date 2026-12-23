@@ -1,7 +1,9 @@
 /target/
 /web/node_modules/
 /web/dist/
-/web/public/starforge_hyperdrive.wasm
+/web/src/wasm/
+# Where builds before 1.1 put the engine.
+/web/public/*.wasm
 *.log
 .DS_Store
 .claude/

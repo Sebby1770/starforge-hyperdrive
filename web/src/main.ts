@@ -1,6 +1,6 @@
 import "./styles.css";
 import { initIdleFade, initUiChrome } from "./effects";
-import { engineFrom, renderWhole, type Engine, type EngineParams, type RenderedFrame } from "./engine";
+import { renderWhole, type Engine, type EngineParams, type RenderedFrame } from "./engine";
 import {
   ADAPTIVE_SCALES,
   EXPORT_FORMATS,
@@ -37,11 +37,14 @@ import {
   type QualityTier
 } from "./instrument-state";
 import { isInteractiveShortcutTarget } from "./keyboard";
+import { loadEngine } from "./load-engine";
 import { startRecording, type Recording } from "./recorder";
 import { RenderPool, poolSizeFor, type PoolWorker } from "./render-pool";
 import { createRenderer, type Look, type RenderMetrics } from "./renderer";
 import { createSoundscape, type Pulse, type SoundSource } from "./sound";
 import { createVault, localStore } from "./vault";
+import baselineUrl from "./wasm/starforge_hyperdrive.wasm?url";
+import simdUrl from "./wasm/starforge_hyperdrive_simd.wasm?url";
 
 /**
  * Shortest gap between animation frames.
@@ -61,8 +64,12 @@ const ADAPTIVE_SAMPLES = 30;
 /** The same, when frames are so late that waiting would be felt. */
 const ADAPTIVE_SAMPLES_LATE = 6;
 
-/** Tier for a held frame: there is no frame rate left to protect. */
+/**
+ * Tiers for a held frame, which has no frame rate to protect: only the wait
+ * after each change. The finer one needs SIMD spread over the pool.
+ */
 const STILL_SCALE = 6;
+const STILL_SCALE_FAST = 12;
 
 const FADE_MS = 700;
 const TOUR_MS = 16_000;
@@ -147,7 +154,7 @@ let engine: Engine;
 let engineModule: WebAssembly.Module;
 
 try {
-  ({ engine, module: engineModule } = await loadEngine());
+  ({ engine, module: engineModule } = await loadEngine({ simd: simdUrl, baseline: baselineUrl }));
 } catch (error) {
   fail(`The engine could not start: ${describe(error)}`);
   throw error;
@@ -202,25 +209,6 @@ function orFail<T>(attempt: () => T, message: string): T {
   }
 }
 
-async function loadEngine() {
-  const response = await fetch(`${import.meta.env.BASE_URL}starforge_hyperdrive.wasm`);
-
-  if (!response.ok) {
-    throw new Error(`the download failed (${response.status}).`);
-  }
-
-  // Compile once and keep the module: every pool worker instantiates it without
-  // fetching or validating the bytes again.
-  const module = await WebAssembly.compile(await response.arrayBuffer());
-  const loaded = engineFrom((await WebAssembly.instantiate(module, {})).exports);
-
-  if (loaded.mode_count() !== MODES.length) {
-    throw new Error(`it has ${loaded.mode_count()} scenes and the page expects ${MODES.length}.`);
-  }
-
-  return { engine: loaded, module };
-}
-
 /** Failure here is never fatal: frames simply keep rendering on this thread. */
 async function startPool() {
   const size = poolSizeFor(navigator.hardwareConcurrency);
@@ -244,7 +232,8 @@ async function startPool() {
 
 function backendLabel() {
   const name = renderer.backend === "webgl" ? "WebGL2" : "Canvas2D";
-  return pool ? `${name} ×${pool.size}` : name;
+  const simd = engine.lane_width() > 1 ? " · SIMD" : "";
+  return `${name}${simd}${pool ? ` ×${pool.size}` : ""}`;
 }
 
 function buildScenes() {
@@ -361,7 +350,11 @@ function currentScale(): number {
     return TIER_SCALES[state.quality];
   }
 
-  return isPlaying ? playbackScale : STILL_SCALE;
+  if (isPlaying) {
+    return playbackScale;
+  }
+
+  return pool && engine.lane_width() > 1 ? STILL_SCALE_FAST : STILL_SCALE;
 }
 
 function paint() {

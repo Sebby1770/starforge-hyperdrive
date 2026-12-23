@@ -220,7 +220,7 @@ describe("nextAdaptiveScale", () => {
   });
 
   it("never climbs above the ceiling", () => {
-    expect(nextAdaptiveScale(6, 0.5, budget)).toBe(6);
+    expect(nextAdaptiveScale(12, 0.5, budget)).toBe(12);
   });
 
   it("climbs only when the higher tier is projected to fit", () => {
