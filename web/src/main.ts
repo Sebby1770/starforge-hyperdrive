@@ -38,6 +38,7 @@ import {
 } from "./instrument-state";
 import { isInteractiveShortcutTarget } from "./keyboard";
 import { loadEngine } from "./load-engine";
+import { createMidi } from "./midi";
 import { startRecording, type Recording } from "./recorder";
 import { RenderPool, poolSizeFor, type PoolWorker } from "./render-pool";
 import { createRenderer, type Look, type RenderMetrics } from "./renderer";
@@ -157,6 +158,7 @@ buildScenes();
 buildPresets();
 buildFormats();
 listen();
+offerMidi();
 initUiChrome();
 initIdleFade(app, () => isPlaying && (document.fullscreenElement === app || tourTimer !== 0));
 togglePanel(window.innerWidth > 1180 && window.innerHeight > 700);
@@ -178,7 +180,7 @@ if (isPlaying) {
   say("Paused, because your system asks for reduced motion. Press Play to animate.");
 }
 
-void startPool();
+void startPool().then(saveForOffline);
 drawThumbnails();
 
 // --- Setup -------------------------------------------------------------------
@@ -228,6 +230,13 @@ async function startPool() {
   }
 
   paint();
+}
+
+/** Nothing depends on the offline copy, so a browser may refuse to keep it. */
+function saveForOffline() {
+  if (import.meta.env.PROD && "serviceWorker" in navigator) {
+    navigator.serviceWorker.register("./sw.js").catch(() => undefined);
+  }
 }
 
 function backendLabel() {
@@ -746,6 +755,65 @@ async function selectSound(source: SoundSource, track?: File) {
   document.querySelectorAll<HTMLButtonElement>("[data-sound]").forEach((button) => {
     button.setAttribute("aria-pressed", String(button.dataset.sound === sound.source));
   });
+}
+
+// --- MIDI --------------------------------------------------------------------
+
+function offerMidi() {
+  if (!("requestMIDIAccess" in navigator)) {
+    return;
+  }
+
+  const button = element<HTMLButtonElement>("#midi-connect");
+  const note = element("#midi-note");
+  let connected = false;
+
+  const midi = createMidi(
+    {
+      onKnobs(values) {
+        const next = { ...state };
+
+        for (const { key, min, max } of sliders) {
+          const value = values[key];
+
+          if (value !== undefined) {
+            next[key] = Math.round(min + (max - min) * value);
+          }
+        }
+
+        update(next);
+      },
+      onPaired: (target) => say(`That knob now sets ${target}.`),
+      onNote(offset) {
+        const count = SCENE_ORDER.length;
+        selectMode(SCENE_ORDER[((offset % count) + count) % count]);
+      },
+      onInputs(names) {
+        note.textContent =
+          names.length > 0
+            ? `${names.join(", ")}. The first four knobs you turn set the four sliders above.`
+            : "No controller found yet. Plug one in and it will be picked up.";
+      }
+    },
+    localStore()
+  );
+
+  button.addEventListener("click", async () => {
+    if (connected) {
+      midi.forget();
+      say("Knobs reset. The next four you turn set the sliders.");
+      return;
+    }
+
+    try {
+      await midi.connect();
+      connected = true;
+      button.textContent = "Reset knobs";
+    } catch {
+      say("MIDI access was not allowed.", true);
+    }
+  });
+  element("#midi").hidden = false;
 }
 
 // --- Saving ------------------------------------------------------------------

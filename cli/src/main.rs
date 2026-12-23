@@ -71,6 +71,11 @@ fn run(arguments: &[String]) -> Result<(), String> {
         Some((command, rest)) => (command.as_str(), rest),
         None => ("help", arguments),
     };
+    let command = if rest.iter().any(|word| word == "--help" || word == "-h") {
+        "help"
+    } else {
+        command
+    };
 
     match command {
         "still" => still(&Options::parse(rest)?),
@@ -370,6 +375,14 @@ mod tests {
     fn options(text: &str) -> Result<Options, String> {
         let words: Vec<String> = text.split_whitespace().map(str::to_owned).collect();
         Options::parse(&words)
+    }
+
+    #[test]
+    fn help_is_never_an_error() {
+        for line in ["", "help", "--help", "still --help", "video titan -h"] {
+            let words: Vec<String> = line.split_whitespace().map(String::from).collect();
+            assert_eq!(run(&words), Ok(()), "{line}");
+        }
     }
 
     #[test]

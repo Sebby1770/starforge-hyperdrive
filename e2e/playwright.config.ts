@@ -10,7 +10,10 @@ export default defineConfig({
   workers: process.env.CI ? 1 : 3,
   reporter: process.env.CI ? [["github"], ["html", { open: "never" }]] : "list",
   use: {
-    trace: "retain-on-failure"
+    actionTimeout: 5_000,
+    trace: "retain-on-failure",
+    // Only the offline test wants one; elsewhere it would hide requests.
+    serviceWorkers: "block"
   },
   projects: [
     {
