@@ -4,6 +4,7 @@
 use core::panic::PanicInfo;
 
 mod fastmath;
+mod scenes;
 
 use fastmath::{abs, cos, exp_neg, sin};
 
@@ -23,7 +24,10 @@ const CHANNELS: usize = 4;
 const MAX_BUFFER_LEN: usize = MAX_WIDTH * MAX_HEIGHT * CHANNELS;
 
 /// Number of distinct field equations and palettes the engine exposes.
-const MODE_COUNT: u32 = 12;
+const MODE_COUNT: u32 = scenes::FIRST_SCENE + scenes::SCENE_COUNT;
+
+/// Largest frame edge `set_frame` accepts.
+const MAX_FRAME_EDGE: u32 = 8192;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct RenderState {
@@ -151,12 +155,14 @@ pub extern "C" fn set_hue(value: f32) {
 #[unsafe(no_mangle)]
 pub extern "C" fn render(elapsed_ms: f32) {
     let state = unsafe { STATE };
-    let len = state.width * state.height * CHANNELS;
+    let rows = state.height.min(strip_capacity(state.width));
+    let len = state.width * rows * CHANNELS;
     let framebuffer = unsafe {
         core::slice::from_raw_parts_mut(core::ptr::addr_of_mut!(FRAMEBUFFER) as *mut u8, len)
     };
 
-    let flux = render_frame(framebuffer, elapsed_ms, state);
+    let total = render_rows(framebuffer, elapsed_ms, state, 0, rows, 0);
+    let flux = total / (state.width * rows) as f32;
 
     unsafe {
         FLUX = flux;
@@ -178,14 +184,69 @@ pub extern "C" fn render(elapsed_ms: f32) {
 #[unsafe(no_mangle)]
 pub extern "C" fn render_band(elapsed_ms: f32, y_start: u32, y_end: u32) -> f32 {
     let state = unsafe { STATE };
-    let len = state.width * state.height * CHANNELS;
+    let rows = state.height.min(strip_capacity(state.width));
+    let len = state.width * rows * CHANNELS;
     let framebuffer = unsafe {
         core::slice::from_raw_parts_mut(core::ptr::addr_of_mut!(FRAMEBUFFER) as *mut u8, len)
     };
 
+    let end = (y_end as usize).min(rows);
+    let start = (y_start as usize).min(end);
+    render_rows(framebuffer, elapsed_ms, state, start, end, 0)
+}
+
+/// How far to widen the view so the subject of a portrait frame is not cut off.
+///
+/// Exactly 1.0 for anything at least as wide as it is tall, which covers every
+/// tier of the resolution ladder and so leaves those pixels untouched.
+fn field_zoom(aspect: f32) -> f32 {
+    (1.0 / aspect).max(1.0)
+}
+
+/// Whole rows of `width` pixels that fit in the framebuffer at once.
+fn strip_capacity(width: usize) -> usize {
+    MAX_BUFFER_LEN / (width * CHANNELS)
+}
+
+/// Select an arbitrary frame size, for stills that are not on the tile ladder.
+///
+/// Edges clamp to `1..=8192`. The frame may be far larger than the framebuffer:
+/// render it in strips of at most `max_strip_rows()` rows. The picture is never
+/// stretched: wide frames reveal more at the sides, tall ones more above and
+/// below (see `field_zoom`).
+#[unsafe(no_mangle)]
+pub extern "C" fn set_frame(width: u32, height: u32) {
+    unsafe {
+        STATE.width = width.clamp(1, MAX_FRAME_EDGE) as usize;
+        STATE.height = height.clamp(1, MAX_FRAME_EDGE) as usize;
+    }
+}
+
+/// Most rows `render_strip` can produce per call at the current frame width.
+#[unsafe(no_mangle)]
+pub extern "C" fn max_strip_rows() -> u32 {
+    unsafe { strip_capacity(STATE.width) as u32 }
+}
+
+/// Render rows `y_start..y_end` to the *start* of the framebuffer and return
+/// their summed exposure.
+///
+/// Same pixels as `render_band`, different placement: a strip needs memory for
+/// its own rows only, which is what lets a 4K still come out of a framebuffer
+/// sized for 1280 x 784. Strips longer than `max_strip_rows()` are cut short.
+#[unsafe(no_mangle)]
+pub extern "C" fn render_strip(elapsed_ms: f32, y_start: u32, y_end: u32) -> f32 {
+    let state = unsafe { STATE };
+    let capacity = strip_capacity(state.width);
     let end = (y_end as usize).min(state.height);
     let start = (y_start as usize).min(end);
-    render_rows(framebuffer, elapsed_ms, state, start, end)
+    let end = end.min(start + capacity);
+    let len = state.width * (end - start) * CHANNELS;
+    let framebuffer = unsafe {
+        core::slice::from_raw_parts_mut(core::ptr::addr_of_mut!(FRAMEBUFFER) as *mut u8, len)
+    };
+
+    render_rows(framebuffer, elapsed_ms, state, start, end, start)
 }
 
 /// Mean per-pixel exposure of the most recent frame, in the range 0.0..=1.6.
@@ -217,20 +278,26 @@ struct FrameConstants {
     spark_seed_y: f32,
 }
 
+#[cfg(test)]
 fn render_frame(framebuffer: &mut [u8], elapsed_ms: f32, state: RenderState) -> f32 {
-    let total = render_rows(framebuffer, elapsed_ms, state, 0, state.height);
+    let total = render_rows(framebuffer, elapsed_ms, state, 0, state.height, 0);
     total / (state.width * state.height) as f32
 }
 
-/// Render rows `y_start..y_end` into `framebuffer` at their absolute offsets and
-/// return the summed exposure of those rows.
+/// Render rows `y_start..y_end`, with frame row `origin` at the start of
+/// `framebuffer`, and return the summed exposure of those rows.
 fn render_rows(
     framebuffer: &mut [u8],
     elapsed_ms: f32,
     state: RenderState,
     y_start: usize,
     y_end: usize,
+    origin: usize,
 ) -> f32 {
+    if state.mode >= scenes::FIRST_SCENE {
+        return scenes::render_rows(framebuffer, elapsed_ms, state, y_start, y_end, origin);
+    }
+
     let RenderState {
         pointer_x,
         pointer_y,
@@ -261,16 +328,17 @@ fn render_rows(
     };
 
     let aspect = width as f32 / height as f32;
+    let zoom = field_zoom(aspect);
     let inv_width = 1.0 / width as f32;
     let inv_height = 1.0 / height as f32;
     let mut flux_total = 0.0_f32;
 
     for y in y_start..y_end {
-        let ny = ((y as f32 * inv_height) - 0.5) * 2.0;
-        let row = y * width * CHANNELS;
+        let ny = ((y as f32 * inv_height) - 0.5) * 2.0 * zoom;
+        let row = (y - origin) * width * CHANNELS;
 
         for x in 0..width {
-            let nx = ((x as f32 * inv_width) - 0.5) * 2.0 * aspect;
+            let nx = ((x as f32 * inv_width) - 0.5) * 2.0 * aspect * zoom;
             let dx = nx - pointer_x;
             let dy = ny - pointer_y;
             let pointer_dist = libm::sqrtf(dx * dx + dy * dy);
@@ -1106,7 +1174,7 @@ mod tests {
                 for band in 0..bands {
                     let y0 = band * state.height / bands;
                     let y1 = (band + 1) * state.height / bands;
-                    sum += render_rows(&mut stitched, 3100.0, state, y0, y1);
+                    sum += render_rows(&mut stitched, 3100.0, state, y0, y1, 0);
                 }
 
                 assert_eq!(whole, stitched, "scale {scale}, {bands} bands diverged");
@@ -1127,7 +1195,7 @@ mod tests {
         let mut frame = vec![0xAB_u8; buffer_len(state)];
         let row_bytes = state.width * CHANNELS;
 
-        render_rows(&mut frame, 1500.0, state, 40, 90);
+        render_rows(&mut frame, 1500.0, state, 40, 90, 0);
 
         assert!(frame[..40 * row_bytes].iter().all(|byte| *byte == 0xAB));
         assert!(frame[90 * row_bytes..].iter().all(|byte| *byte == 0xAB));
@@ -1177,6 +1245,48 @@ mod tests {
             "the exported flux must follow engine state ({bright} !> {dim})"
         );
 
+        reset_state();
+    }
+
+    #[test]
+    fn oversized_frames_render_through_strips_without_leaving_the_buffer() {
+        let _guard = engine_lock();
+        reset_state();
+
+        set_frame(3840, 2160);
+        assert_eq!((width(), height()), (3840, 2160));
+        let rows = max_strip_rows();
+        assert!((1..2160).contains(&rows));
+        assert!(rows as usize * 3840 * CHANNELS <= MAX_BUFFER_LEN);
+
+        // Asking for the whole frame is cut to what fits, and `render` is safe.
+        assert!(render_strip(500.0, 0, 2160) > 0.0);
+        render(500.0);
+        assert_eq!(render_strip(500.0, 2160, 9999), 0.0);
+
+        set_frame(0, u32::MAX);
+        assert_eq!((width(), height()), (1, MAX_FRAME_EDGE));
+        reset_state();
+    }
+
+    #[test]
+    fn a_strip_holds_the_same_pixels_as_its_band() {
+        let _guard = engine_lock();
+        reset_state();
+
+        let read = |offset: usize, len: usize| unsafe {
+            core::slice::from_raw_parts(
+                (core::ptr::addr_of!(FRAMEBUFFER) as *const u8).add(offset),
+                len,
+            )
+            .to_vec()
+        };
+        let row = width() as usize * CHANNELS;
+        let band_sum = render_band(1200.0, 40, 71);
+        let band = read(40 * row, 31 * row);
+        let strip_sum = render_strip(1200.0, 40, 71);
+        assert_eq!(band_sum, strip_sum);
+        assert!(band == read(0, 31 * row));
         reset_state();
     }
 }

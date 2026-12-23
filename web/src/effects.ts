@@ -1,61 +1,28 @@
-/** React Bits–inspired vanilla effects: spotlight cards, aurora, border glow. */
+/** Hiding the interface: on request, and by itself while someone is watching. */
 
 import { isInteractiveShortcutTarget } from "./keyboard";
-
-export function initSpotlightCards(root: ParentNode = document) {
-  const cards = Array.from(root.querySelectorAll<HTMLElement>(".spotlight-card"));
-
-  if (cards.length === 0) {
-    return () => {};
-  }
-
-  const handleMove = (event: PointerEvent) => {
-    for (const card of cards) {
-      const rect = card.getBoundingClientRect();
-      const x = event.clientX - rect.left;
-      const y = event.clientY - rect.top;
-      card.style.setProperty("--spot-x", `${x}px`);
-      card.style.setProperty("--spot-y", `${y}px`);
-    }
-  };
-
-  window.addEventListener("pointermove", handleMove, { passive: true });
-  return () => window.removeEventListener("pointermove", handleMove);
-}
 
 export function initUiChrome() {
   const shell = document.querySelector<HTMLElement>(".app-shell");
   const hideButton = document.querySelector<HTMLButtonElement>("#hide-ui");
-  const hints = document.querySelector<HTMLElement>(".keyboard-hints");
 
   if (!shell || !hideButton) {
     return () => {};
   }
 
+  const label = hideButton.querySelector("[data-label]") ?? hideButton;
   let hidden = false;
 
   const toggle = () => {
     hidden = !hidden;
     shell.classList.toggle("ui-hidden", hidden);
-    hideButton.textContent = hidden ? "Show UI" : "Hide UI";
+    label.textContent = hidden ? "Show UI" : "Hide UI";
     hideButton.setAttribute("aria-pressed", String(hidden));
-    if (hints) {
-      hints.hidden = hidden;
-    }
   };
 
-  hideButton.addEventListener("click", toggle);
-
   const handleKey = (event: KeyboardEvent) => {
-    if (event.key !== "h" && event.key !== "H") {
-      return;
-    }
-
-    // Hide-UI is a global shortcut like every other one, so it has to yield to
-    // native activation in exactly the same cases. Checking only for a text
-    // input let `H` fire while a button or slider held focus, which contradicted
-    // the documented shortcut contract and stole the key from the control.
     if (
+      event.key.toLowerCase() !== "h" ||
       event.metaKey ||
       event.ctrlKey ||
       event.altKey ||
@@ -69,9 +36,43 @@ export function initUiChrome() {
     event.preventDefault();
   };
 
+  hideButton.addEventListener("click", toggle);
   window.addEventListener("keydown", handleKey);
   return () => {
     hideButton.removeEventListener("click", toggle);
     window.removeEventListener("keydown", handleKey);
+  };
+}
+
+/**
+ * Fade the interface out after `delayMs` without input, while `watching()`.
+ *
+ * Never hides around keyboard focus: someone tabbing through the controls would
+ * lose their place.
+ */
+export function initIdleFade(shell: HTMLElement, watching: () => boolean, delayMs = 3500) {
+  let timer = 0;
+
+  const rest = () => {
+    const focused = document.activeElement;
+    const busy = focused !== null && focused !== document.body && shell.contains(focused);
+
+    if (watching() && !busy) {
+      shell.classList.add("is-idle");
+    }
+  };
+
+  const wake = () => {
+    shell.classList.remove("is-idle");
+    window.clearTimeout(timer);
+    timer = window.setTimeout(rest, delayMs);
+  };
+
+  const events = ["pointermove", "pointerdown", "keydown", "wheel", "focusin"] as const;
+  events.forEach((name) => window.addEventListener(name, wake, { passive: true }));
+  wake();
+  return () => {
+    window.clearTimeout(timer);
+    events.forEach((name) => window.removeEventListener(name, wake));
   };
 }

@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
@@ -18,6 +19,9 @@ const requiredFunctions = [
   "framebuffer_ptr",
   "render",
   "render_band",
+  "render_strip",
+  "set_frame",
+  "max_strip_rows",
   "flux",
   "set_pointer",
   "set_mode",
@@ -40,7 +44,7 @@ const MIN_SCALE = 2;
 const MAX_SCALE = 8;
 const TILE_WIDTH = 160;
 const TILE_HEIGHT = 98;
-const MODE_COUNT = 12;
+const MODE_COUNT = 20;
 
 if (engine.mode_count() !== MODE_COUNT) {
   throw new Error(`Engine reports ${engine.mode_count()} modes, expected ${MODE_COUNT}.`);
@@ -366,6 +370,67 @@ if (Math.abs(clampedSum / (engine.width() * engine.height()) - engine.flux()) > 
   throw new Error("An over-long band must clamp to the frame height.");
 }
 
+// Strips are how the control surface renders everything. For every mode, a frame
+// cut into uneven strips must match the whole-frame render exactly.
+const PIXELS = width * height * 4;
+for (let mode = 0; mode < MODE_COUNT; mode += 1) {
+  engine.set_resolution(MIN_SCALE);
+  engine.set_mode(mode);
+  engine.set_intensity(0.9);
+  engine.render(5000);
+  const whole = Buffer.from(engine.memory.buffer, engine.framebuffer_ptr(), PIXELS).toString("latin1");
+  let stitched = "";
+
+  for (const [y0, y1] of [[0, 1], [1, 90], [90, 91], [91, height]]) {
+    engine.render_strip(5000, y0, y1);
+    stitched += Buffer.from(
+      engine.memory.buffer,
+      engine.framebuffer_ptr(),
+      (y1 - y0) * width * 4
+    ).toString("latin1");
+  }
+
+  if (stitched !== whole) {
+    throw new Error(`Mode ${mode}: strips do not reassemble the whole frame.`);
+  }
+}
+
+// A 4K frame does not fit in the framebuffer, so its strips must be capped.
+engine.set_frame(3840, 2160);
+const stripRows = engine.max_strip_rows();
+if (engine.width() !== 3840 || engine.height() !== 2160 || stripRows < 1 || stripRows >= 2160) {
+  throw new Error(`4K frame reported ${engine.width()}x${engine.height()}, ${stripRows} rows per strip.`);
+}
+if (engine.framebuffer_ptr() + stripRows * 3840 * 4 > engine.memory.buffer.byteLength) {
+  throw new Error("A full 4K strip would leave WASM memory.");
+}
+
+// Share links promise the same picture forever. These are hashes of frames from
+// v0.5.0; if one changes, every link to that mode changed with it.
+const CLASSIC_HASHES = [
+  "4f227f8563cffeeb",
+  "f255131a4c7955c4",
+  "f10b5c6a8281dd31",
+  "d52b818296c67747",
+  "70ed96af141a28de",
+  "5c3e491d4b46d233",
+  "135f2306648d15fc",
+  "629fa6767020a7f3",
+  "5e0b93482b9f7d1e",
+  "e76173dc93867db6",
+  "5ba89b01a61c8f45",
+  "bf7a388c7bd54873"
+];
+CLASSIC_HASHES.forEach((expected, mode) => {
+  const { frame } = (engine.set_resolution(MIN_SCALE), renderScenario({ ...baselineInput, mode, hue: 0.2 }));
+  const actual = createHash("sha256").update(frame).digest("hex").slice(0, 16);
+
+  if (actual !== expected) {
+    throw new Error(`Mode ${mode} no longer matches v0.5.0 (${actual}, expected ${expected}).`);
+  }
+});
+
+console.log(`Strips reassemble exactly in all ${MODE_COUNT} modes; classic modes match v0.5.0.`);
 console.log(
   `Banded rendering is bit-identical to whole-frame rendering at ${bandedTiers.join(", ")} ` +
     `for 1, 3, 7 and 8 bands.`

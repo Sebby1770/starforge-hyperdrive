@@ -1,8 +1,8 @@
 /**
  * @vitest-environment jsdom
  */
-import { beforeEach, describe, expect, it } from "vitest";
-import { initUiChrome } from "../effects";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { initIdleFade, initUiChrome } from "../effects";
 
 function mountChrome() {
   document.body.innerHTML = `
@@ -86,5 +86,40 @@ describe("initUiChrome", () => {
   it("does nothing when the chrome is absent", () => {
     document.body.innerHTML = "<main></main>";
     expect(() => initUiChrome()).not.toThrow();
+  });
+});
+
+describe("initIdleFade", () => {
+  let stop = () => {};
+
+  beforeEach(() => vi.useFakeTimers());
+  afterEach(() => {
+    stop();
+    vi.useRealTimers();
+  });
+
+  it("fades after a rest and returns on any input", () => {
+    const { shell } = mountChrome();
+    stop = initIdleFade(shell, () => true, 1000);
+    vi.advanceTimersByTime(1100);
+    expect(shell.classList.contains("is-idle")).toBe(true);
+
+    window.dispatchEvent(new Event("pointermove"));
+    expect(shell.classList.contains("is-idle")).toBe(false);
+  });
+
+  it("stays put when nobody is watching", () => {
+    const { shell } = mountChrome();
+    stop = initIdleFade(shell, () => false, 1000);
+    vi.advanceTimersByTime(5000);
+    expect(shell.classList.contains("is-idle")).toBe(false);
+  });
+
+  it("never fades out from under keyboard focus", () => {
+    const { shell, otherButton } = mountChrome();
+    stop = initIdleFade(shell, () => true, 1000);
+    otherButton.focus();
+    vi.advanceTimersByTime(5000);
+    expect(shell.classList.contains("is-idle")).toBe(false);
   });
 });

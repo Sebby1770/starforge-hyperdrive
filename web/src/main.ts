@@ -1,1002 +1,1104 @@
 import "./styles.css";
-import { isInteractiveShortcutTarget } from "./keyboard";
-import { initSpotlightCards, initUiChrome } from "./effects";
-import { createRenderer, type RenderMetrics } from "./renderer";
-import { createDriveAudio } from "./drive-audio";
-import { RenderPool, poolSizeFor, type EngineParams, type PoolWorker } from "./render-pool";
+import { initIdleFade, initUiChrome } from "./effects";
+import { engineFrom, renderWhole, type Engine, type EngineParams, type RenderedFrame } from "./engine";
 import {
   ADAPTIVE_SCALES,
-  DEFAULT_STATE,
-  EXPORT_SCALE,
+  EXPORT_FORMATS,
+  MAX_GLOW,
   MAX_HUE,
   MAX_INTENSITY,
   MAX_SEED,
   MAX_SPEED,
+  MIN_GLOW,
   MIN_HUE,
   MIN_INTENSITY,
   MIN_SPEED,
   MODES,
+  MODE_NOTES,
+  OPENING_MODE,
   PRESETS,
+  SCENE_ORDER,
+  TILE_HEIGHT,
+  TILE_WIDTH,
   TIER_SCALES,
   boundedInteger,
+  exportFormat,
   instrumentSearchParams,
+  neighbourMode,
   nextAdaptiveScale,
   normaliseState,
+  heldPointer,
+  heldSearchParams,
+  parseHeldPointer,
+  parseHeldTime,
   parseInstrumentState,
   resolutionForScale,
   type InstrumentState,
   type QualityTier
 } from "./instrument-state";
-
-type StarforgeExports = {
-  memory: WebAssembly.Memory;
-  width: () => number;
-  height: () => number;
-  max_width: () => number;
-  max_height: () => number;
-  mode_count: () => number;
-  set_resolution: (scale: number) => number;
-  framebuffer_ptr: () => number;
-  render: (elapsedMs: number) => void;
-  flux: () => number;
-  set_pointer: (x: number, y: number, down: number) => void;
-  set_mode: (mode: number) => void;
-  set_intensity: (value: number) => void;
-  set_hue: (value: number) => void;
-  reseed: (value: number) => void;
-};
-
-type StateUpdateOptions = {
-  announce?: string;
-  syncUrl?: boolean;
-};
-
-const TARGET_FRAME_MS = 1000 / 45;
+import { isInteractiveShortcutTarget } from "./keyboard";
+import { startRecording, type Recording } from "./recorder";
+import { RenderPool, poolSizeFor, type PoolWorker } from "./render-pool";
+import { createRenderer, type Look, type RenderMetrics } from "./renderer";
+import { createSoundscape, type Pulse, type SoundSource } from "./sound";
+import { createVault, localStore } from "./vault";
 
 /**
- * Engine frame cost the adaptive controller aims to stay under.
+ * Shortest gap between animation frames.
  *
- * Deliberately below `TARGET_FRAME_MS` so the browser keeps headroom for the
- * texture upload, compositing, and everything else sharing the main thread.
+ * A little under a 60 Hz refresh, so displays at 60 draw every refresh while
+ * faster ones settle on a steady divisor. Setting it *at* the interval makes
+ * ordinary timer jitter skip refreshes and halve the frame rate.
  */
-const ADAPTIVE_BUDGET_MS = 16;
+const MIN_FRAME_MS = 1000 / 60 - 3;
 
-/**
- * Frame-cost budget while the render pool is active.
- *
- * `ADAPTIVE_BUDGET_MS` is set below the frame interval to leave the main thread
- * room for upload and compositing, because there the engine runs *on* the main
- * thread. Pool frames render on worker threads, so that contention is gone and
- * the only requirement is that a frame lands inside the frame interval. The 15%
- * margin absorbs frame-to-frame variance and the texture upload.
- */
-const POOL_BUDGET_MS = TARGET_FRAME_MS * 0.85;
+/** Engine cost automatic quality aims for on the main thread, and on the pool. */
+const MAIN_BUDGET_MS = 11;
+const POOL_BUDGET_MS = (1000 / 60) * 0.8;
 
-/** Consecutive samples required before the adaptive tier is allowed to move. */
-const ADAPTIVE_SAMPLE_WINDOW = 30;
+/** Frames measured before automatic quality may move. */
+const ADAPTIVE_SAMPLES = 30;
+/** The same, when frames are so late that waiting would be felt. */
+const ADAPTIVE_SAMPLES_LATE = 6;
 
-/**
- * Tier used for a held frame while quality is automatic.
- *
- * A paused instrument has no frame rate to protect, so the budget that governs
- * playback does not apply: one slower render buys a visibly sharper still, which
- * is the state people actually screenshot and export from.
- */
-const STILL_SCALE = 4;
+/** Tier for a held frame: there is no frame rate left to protect. */
+const STILL_SCALE = 6;
 
-const app = requiredElement<HTMLElement>("#app");
-const canvas = requiredElement<HTMLCanvasElement>("#starfield");
-const fpsDisplay = requiredElement<HTMLElement>("#fps");
-const fluxDisplay = requiredElement<HTMLElement>("#flux");
-const renderDisplay = requiredElement<HTMLElement>("#render-ms");
-const backendDisplay = requiredElement<HTMLElement>("#backend");
-const resolutionDisplay = requiredElement<HTMLElement>("#resolution");
-const motionDisplay = requiredElement<HTMLElement>("#motion-state");
-const statusDisplay = requiredElement<HTMLElement>("#status");
-const intensityInput = requiredElement<HTMLInputElement>("#intensity");
-const intensityOutput = requiredElement<HTMLOutputElement>("#intensity-output");
-const speedInput = requiredElement<HTMLInputElement>("#speed");
-const speedOutput = requiredElement<HTMLOutputElement>("#speed-output");
-const hueInput = requiredElement<HTMLInputElement>("#hue");
-const hueOutput = requiredElement<HTMLOutputElement>("#hue-output");
-const driveAudioButton = requiredElement<HTMLButtonElement>("#drive-audio");
-const driveAudioLabel = requiredElement<HTMLElement>("#drive-audio-label");
-const driveAudio = createDriveAudio(true);
-const qualitySelect = requiredElement<HTMLSelectElement>("#quality");
-const seedInput = requiredElement<HTMLInputElement>("#seed");
-const shuffleButton = requiredElement<HTMLButtonElement>("#shuffle");
-const playbackButton = requiredElement<HTMLButtonElement>("#playback");
-const playbackLabel = requiredElement<HTMLElement>("#playback-label");
-const copyLinkButton = requiredElement<HTMLButtonElement>("#copy-link");
-const exportButton = requiredElement<HTMLButtonElement>("#export-png");
-const fullscreenButton = requiredElement<HTMLButtonElement>("#fullscreen");
-const fullscreenLabel = requiredElement<HTMLElement>("#fullscreen-label");
-const modeButtons = Array.from(document.querySelectorAll<HTMLButtonElement>(".mode-button"));
-const presetButtons = Array.from(document.querySelectorAll<HTMLButtonElement>(".preset-button"));
-const reducedMotionQuery = window.matchMedia("(prefers-reduced-motion: reduce)");
+const FADE_MS = 700;
+const TOUR_MS = 16_000;
+const OPENING_MS = 2400;
+const UNDO_LIMIT = 50;
 
-let renderer: ReturnType<typeof createRenderer>;
-
-try {
-  renderer = createRenderer(canvas);
-} catch (error) {
-  showFatalError("This browser cannot create the WebGL or 2D canvas Starforge needs.");
-  throw error;
-}
-
-const activeRenderer = renderer;
-let lastMetrics: RenderMetrics = {
-  backend: activeRenderer.backend,
-  uploadMs: 0,
-  drawMs: 0
+const app = element<HTMLElement>("#app");
+const canvas = element<HTMLCanvasElement>("#starfield");
+const statusLine = element<HTMLElement>("#status");
+const panel = element<HTMLElement>("#panel");
+const panelToggle = element<HTMLButtonElement>("#panel-toggle");
+const seedInput = element<HTMLInputElement>("#seed");
+const qualitySelect = element<HTMLSelectElement>("#quality");
+const formatSelect = element<HTMLSelectElement>("#format");
+const undoButton = element<HTMLButtonElement>("#undo");
+const tourButton = element<HTMLButtonElement>("#tour");
+const recordButton = element<HTMLButtonElement>("#record");
+const exportButton = element<HTMLButtonElement>("#export-png");
+const fullscreenButton = element<HTMLButtonElement>("#fullscreen");
+const trackInput = element<HTMLInputElement>("#track-file");
+const meters = {
+  fps: element("#fps"),
+  frame: element("#render-ms"),
+  resolution: element("#resolution"),
+  backend: element("#backend"),
+  flux: element("#flux")
 };
+const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)");
 
-let instrumentState = readUrlState();
-let isPlaying = !reducedMotionQuery.matches;
-let pointerDown = false;
-let animationFrameId: number | null = null;
-let simulationTime = reducedMotionQuery.matches ? 2400 : 0;
-let lastPaintAt = performance.now();
-let lastMeterUpdate = 0;
-let fpsAverage = 45;
-let engineMsAverage = 0;
-let adaptiveSamples = 0;
+const SLIDERS = [
+  { key: "intensity", min: MIN_INTENSITY, max: MAX_INTENSITY, unit: "%", spoken: "percent" },
+  { key: "speed", min: MIN_SPEED, max: MAX_SPEED, unit: "%", spoken: "percent" },
+  { key: "hue", min: MIN_HUE, max: MAX_HUE, unit: "°", spoken: "degrees" },
+  { key: "glow", min: MIN_GLOW, max: MAX_GLOW, unit: "%", spoken: "percent" }
+] as const;
+const sliders = SLIDERS.map((slider) => ({
+  ...slider,
+  input: element<HTMLInputElement>(`#${slider.key}`),
+  output: element<HTMLOutputElement>(`#${slider.key}-output`)
+}));
 
-/** Flux of the frame currently on screen, from whichever path rendered it. */
+const sound = createSoundscape();
+const vault = createVault(localStore());
+
+let state = readLinkedState();
+const linkedMoment = parseHeldTime(window.location.search);
+let isPlaying = linkedMoment === null && !reducedMotion.matches;
+let clock = linkedMoment ?? (reducedMotion.matches ? OPENING_MS : 0);
+/** Pointer in field units, resting at the centre. */
+let pointer = {
+  ...(linkedMoment === null ? { x: 0, y: 0 } : parseHeldPointer(window.location.search)),
+  down: false
+};
+let pulse: Pulse = { bass: 0, level: 0 };
+const undoStack: InstrumentState[] = [];
+
+/** Tier playback has settled on, kept while a held frame borrows a finer one. */
+let playbackScale: number = ADAPTIVE_SCALES[0];
+let engineMs = 0;
+let engineSamples = 0;
+let metrics: RenderMetrics = { uploadMs: 0, drawMs: 0 };
 let lastFlux = 0;
+let framesShown = 0;
+let lastFrameAt = 0;
+let lastMeterAt = 0;
+let animation = 0;
+let fadeAnimation = 0;
+let quietTimer = 0;
+let tourTimer = 0;
+let recording: Recording | null = null;
 
-/**
- * Pointer as last sent to the engine.
- *
- * The main-thread engine keeps its own copy, but pool workers are handed the
- * complete state with every frame, so the control surface needs to hold it.
- */
-const pointer = { x: 0, y: 0, down: false };
-
-/**
- * Parallel renderer, once its workers are up. Null means frames render on the
- * main thread: before the pool is ready, on single-core machines, and for good
- * after any worker failure.
- */
 let pool: RenderPool | null = null;
-let poolFrameInFlight = false;
-let poolFrameQueued = false;
+let poolBusy = false;
+let poolAgain = false;
 
-/**
- * Tier the adaptive controller has settled on for playback.
- *
- * Tracked separately from `activeScale` because pausing and exporting both move
- * the engine off it temporarily, and resuming has to come back to the measured
- * tier rather than to whatever the last render happened to use.
- */
-let adaptiveScale = 0;
+const renderer = orFail(
+  () => createRenderer(canvas, { fadeMs: FADE_MS, onRestored: () => paint() }),
+  "This browser cannot show the picture: it offers neither WebGL2 nor a 2D canvas."
+);
 
-syncControls();
-syncDriveAudioUi();
-
-let wasm: StarforgeExports;
+let engine: Engine;
 let engineModule: WebAssembly.Module;
 
 try {
-  ({ engine: wasm, module: engineModule } = await loadWasm());
+  ({ engine, module: engineModule } = await loadEngine());
 } catch (error) {
-  const detail = error instanceof Error ? error.message : "Unknown WebAssembly error.";
-  showFatalError(`Starforge could not ignite: ${detail}`);
+  fail(`The engine could not start: ${describe(error)}`);
   throw error;
 }
 
-let activeScale = 0;
-let width = 0;
-let height = 0;
-let bufferSize = 0;
-let framebuffer = new Uint8ClampedArray(0);
-
-applyScale(initialScale());
-adaptiveScale = activeScale;
-
-if (!isPlaying && instrumentState.quality === "auto") {
-  applyScale(STILL_SCALE);
-}
-
-backendDisplay.textContent = activeRenderer.backend === "webgl" ? "WebGL2" : "Canvas2D";
-
+buildScenes();
+buildPresets();
+buildFormats();
+listen();
 initUiChrome();
-initSpotlightCards();
-
-applyEngineState();
-writeUrlState();
+initIdleFade(app, () => isPlaying && (document.fullscreenElement === app || tourTimer !== 0));
+togglePanel(window.innerWidth > 1180 && window.innerHeight > 700);
+syncControls();
+syncPlayback();
+syncVault();
+meters.backend.textContent = backendLabel();
 fitCanvas();
-paintFrame();
-updateTelemetry();
-syncPlaybackUi();
-syncFullscreenUi();
+writeLink();
+paint();
 app.setAttribute("aria-busy", "false");
 
 if (isPlaying) {
   startAnimation();
-  setStatus("Drive online. Move across the field or use the controls to shape it.");
+  say("Move to steer. Press and hold to pull harder.");
+} else if (linkedMoment !== null) {
+  say("Opened on a held frame. Press Play to set it moving.");
 } else {
-  setStatus("Reduced motion detected. The field is paused; press Play to animate it.");
+  say("Paused, because your system asks for reduced motion. Press Play to animate.");
 }
 
-// The first frame is already on screen from the main thread; bring the pool up
-// in the background and switch to it once every worker has the engine loaded.
-void startRenderPool();
+void startPool();
+drawThumbnails();
 
-window.addEventListener("resize", fitCanvas, { passive: true });
-window.addEventListener("popstate", () => {
-  updateInstrumentState(readUrlState(), {
-    announce: "Shared instrument state restored.",
-    syncUrl: false
-  });
-});
+// --- Setup -------------------------------------------------------------------
 
-canvas.addEventListener("pointermove", sendPointer);
-canvas.addEventListener("pointerdown", (event) => {
-  pointerDown = true;
-  canvas.setPointerCapture(event.pointerId);
-  sendPointer(event);
-});
-canvas.addEventListener("pointerup", (event) => {
-  pointerDown = false;
-  sendPointer(event);
+function element<T extends Element = HTMLElement>(selector: string): T {
+  const found = document.querySelector<T>(selector);
 
-  if (canvas.hasPointerCapture(event.pointerId)) {
-    canvas.releasePointerCapture(event.pointerId);
-  }
-});
-canvas.addEventListener("pointercancel", resetPointer);
-canvas.addEventListener("pointerleave", () => {
-  if (!pointerDown) {
-    setEnginePointer(0, 0, false);
-    paintFrameIfPaused();
-  }
-});
-
-modeButtons.forEach((button) => {
-  button.addEventListener("click", () => {
-    const mode = Number(button.dataset.mode);
-
-    if (!Number.isInteger(mode)) {
-      return;
-    }
-
-    selectMode(mode);
-  });
-});
-
-presetButtons.forEach((button) => {
-  button.addEventListener("click", () => {
-    const preset = PRESETS.find((candidate) => candidate.id === button.dataset.preset);
-
-    if (!preset) {
-      return;
-    }
-
-    updateInstrumentState(
-      { ...instrumentState, ...preset.state },
-      { announce: `${preset.name} preset loaded.` }
-    );
-  });
-});
-
-intensityInput.addEventListener("input", () => {
-  const intensity = boundedInteger(
-    intensityInput.value,
-    MIN_INTENSITY,
-    MAX_INTENSITY,
-    instrumentState.intensity
-  );
-  updateInstrumentState({ ...instrumentState, intensity });
-});
-
-speedInput.addEventListener("input", () => {
-  const speed = boundedInteger(speedInput.value, MIN_SPEED, MAX_SPEED, instrumentState.speed);
-  updateInstrumentState({ ...instrumentState, speed });
-});
-
-hueInput.addEventListener("input", () => {
-  const hue = boundedInteger(hueInput.value, MIN_HUE, MAX_HUE, instrumentState.hue);
-  updateInstrumentState({ ...instrumentState, hue });
-});
-
-driveAudioButton.addEventListener("click", () => {
-  driveAudio.setMuted(!driveAudio.muted);
-  syncDriveAudioUi();
-  setStatus(driveAudio.muted ? "Drive audio off." : "Drive audio following flux.");
-});
-
-qualitySelect.addEventListener("change", () => {
-  updateInstrumentState(
-    { ...instrumentState, quality: qualitySelect.value as QualityTier },
-    { announce: `${qualitySelect.value} quality selected.` }
-  );
-});
-
-seedInput.addEventListener("change", applySeedInput);
-seedInput.addEventListener("keydown", (event) => {
-  if (event.key === "Enter") {
-    event.preventDefault();
-    applySeedInput();
-    seedInput.select();
-  }
-});
-
-shuffleButton.addEventListener("click", randomiseSeed);
-playbackButton.addEventListener("click", () => setPlaying(!isPlaying));
-copyLinkButton.addEventListener("click", () => void copyShareLink());
-exportButton.addEventListener("click", () => void exportPng());
-fullscreenButton.addEventListener("click", () => void toggleFullscreen());
-
-document.addEventListener("fullscreenchange", () => {
-  syncFullscreenUi();
-  fitCanvas();
-});
-document.addEventListener("keydown", handleKeyboardShortcut);
-
-reducedMotionQuery.addEventListener("change", (event) => {
-  if (event.matches && isPlaying) {
-    setPlaying(false, "Reduced motion is now active. The field has been paused.");
-  } else if (!event.matches) {
-    setStatus("Reduced motion is off. Press Play whenever you want to resume the field.");
-  }
-});
-
-function requiredElement<T extends Element>(selector: string): T {
-  const element = document.querySelector<T>(selector);
-
-  if (!element) {
+  if (!found) {
     throw new Error(`Starforge UI is missing ${selector}.`);
   }
 
-  return element;
+  return found;
 }
 
-async function loadWasm(): Promise<{ engine: StarforgeExports; module: WebAssembly.Module }> {
-  const wasmUrl = `${import.meta.env.BASE_URL}starforge_hyperdrive.wasm`;
-  const response = await fetch(wasmUrl);
+function orFail<T>(attempt: () => T, message: string): T {
+  try {
+    return attempt();
+  } catch (error) {
+    fail(message);
+    throw error;
+  }
+}
+
+async function loadEngine() {
+  const response = await fetch(`${import.meta.env.BASE_URL}starforge_hyperdrive.wasm`);
 
   if (!response.ok) {
-    throw new Error(`Unable to load the engine (${response.status}).`);
+    throw new Error(`the download failed (${response.status}).`);
   }
 
-  const bytes = await response.arrayBuffer();
-  // Compile once and keep the module: the render pool instantiates it in every
-  // worker without fetching or validating the bytes again.
-  const module = await WebAssembly.compile(bytes);
-  const instance = await WebAssembly.instantiate(module, {});
-  const exports = instance.exports as Record<string, unknown>;
-  const requiredFunctions: Array<keyof Omit<StarforgeExports, "memory">> = [
-    "width",
-    "height",
-    "max_width",
-    "max_height",
-    "mode_count",
-    "set_resolution",
-    "framebuffer_ptr",
-    "render",
-    "flux",
-    "set_pointer",
-    "set_mode",
-    "set_intensity",
-    "set_hue",
-    "reseed"
-  ];
+  // Compile once and keep the module: every pool worker instantiates it without
+  // fetching or validating the bytes again.
+  const module = await WebAssembly.compile(await response.arrayBuffer());
+  const loaded = engineFrom((await WebAssembly.instantiate(module, {})).exports);
 
-  if (!(exports.memory instanceof WebAssembly.Memory)) {
-    throw new Error("The engine did not export WebAssembly memory.");
+  if (loaded.mode_count() !== MODES.length) {
+    throw new Error(`it has ${loaded.mode_count()} scenes and the page expects ${MODES.length}.`);
   }
 
-  for (const name of requiredFunctions) {
-    if (typeof exports[name] !== "function") {
-      throw new Error(`The engine is missing its ${name} export.`);
-    }
-  }
-
-  const engine = exports as unknown as StarforgeExports;
-
-  if (engine.mode_count() !== MODES.length) {
-    throw new Error(
-      `The engine offers ${engine.mode_count()} modes but the interface lists ${MODES.length}.`
-    );
-  }
-
-  return { engine, module };
+  return { engine: loaded, module };
 }
 
-/**
- * Bring up the parallel renderer.
- *
- * Failure is never fatal: the instrument simply stays on the main-thread path
- * it has been using since the first frame.
- */
-async function startRenderPool() {
+/** Failure here is never fatal: frames simply keep rendering on this thread. */
+async function startPool() {
   const size = poolSizeFor(navigator.hardwareConcurrency);
 
   if (size === 0 || typeof Worker === "undefined") {
     return;
   }
 
-  const spawn = () =>
-    new Worker(new URL("./render-worker.ts", import.meta.url), {
-      type: "module"
-    }) as unknown as PoolWorker;
-
-  const created = await RenderPool.create(engineModule, size, spawn);
-
-  if (!created) {
-    return;
-  }
-
-  pool = created;
-  backendDisplay.textContent = `${backendLabel()} ×${created.size}`;
-  backendDisplay.title = `Rendering in parallel on ${created.size} worker threads`;
-  // Re-measure from scratch: the adaptive controller's history describes the
-  // single-threaded cost, which no longer applies.
-  engineMsAverage = 0;
-  adaptiveSamples = 0;
-  paintFrame();
+  pool = await RenderPool.create(
+    engineModule,
+    size,
+    () =>
+      new Worker(new URL("./render-worker.ts", import.meta.url), {
+        type: "module"
+      }) as unknown as PoolWorker
+  );
+  meters.backend.textContent = backendLabel();
+  resetMeasurements();
+  paint();
 }
 
 function backendLabel() {
-  return activeRenderer.backend === "webgl" ? "WebGL2" : "Canvas2D";
+  const name = renderer.backend === "webgl" ? "WebGL2" : "Canvas2D";
+  return pool ? `${name} ×${pool.size}` : name;
 }
 
-/** Complete engine state for one frame, as the pool workers need it. */
-function currentEngineParams(scale = activeScale): EngineParams {
+function buildScenes() {
+  const strip = element("#scenes");
+
+  for (const mode of SCENE_ORDER) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "mode-button";
+    button.dataset.mode = String(mode);
+    const picture = document.createElement("canvas");
+    picture.setAttribute("aria-hidden", "true");
+    button.append(picture, MODES[mode]);
+    button.addEventListener("click", () => selectMode(mode));
+    strip.append(button);
+  }
+}
+
+function buildPresets() {
+  const list = element("#presets");
+
+  for (const preset of PRESETS) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.textContent = preset.name;
+    button.dataset.preset = preset.id;
+    button.addEventListener("click", () => {
+      remember();
+      update({ ...state, ...preset.state }, `${preset.name} loaded.`);
+    });
+    list.append(button);
+  }
+}
+
+function buildFormats() {
+  for (const { id, name, width, height } of EXPORT_FORMATS) {
+    formatSelect.append(new Option(`${name}, ${width} × ${height}`, id));
+  }
+}
+
+/** Fill in the scene pictures one at a time, when the page has a moment. */
+function drawThumbnails() {
+  const buttons = [...document.querySelectorAll<HTMLButtonElement>(".mode-button")];
+  const later: (work: () => void) => void =
+    "requestIdleCallback" in window
+      ? (work) => window.requestIdleCallback(work, { timeout: 400 })
+      : (work) => window.setTimeout(work, 30);
+
+  const step = () => {
+    const button = buttons.shift();
+    const picture = button?.querySelector("canvas");
+
+    if (button && picture) {
+      const mode = Number(button.dataset.mode);
+      // The scene's own preset, so the picture shows it at its best.
+      const look = PRESETS.find((preset) => preset.state.mode === mode)?.state;
+      drawThumbnail(picture, normaliseState({ ...state, hue: 0, ...look, mode }), 6000);
+      later(step);
+    }
+  };
+
+  later(step);
+}
+
+function drawThumbnail(target: HTMLCanvasElement, scene: InstrumentState, atMs: number) {
+  const { pixels, width, height } = renderWhole(engine, {
+    ...engineParams(scene),
+    ...resolutionForScale(1),
+    pointerX: 0,
+    pointerY: 0,
+    pointerDown: false,
+    elapsedMs: atMs
+  });
+  target.width = width;
+  target.height = height;
+  target.getContext("2d")?.putImageData(new ImageData(new Uint8ClampedArray(pixels), width, height), 0, 0);
+}
+
+// --- Rendering ---------------------------------------------------------------
+
+/** Engine settings for a composition, before any size, pointer or sound. */
+function engineParams(from: InstrumentState) {
   return {
-    scale,
-    mode: instrumentState.mode,
-    intensity: instrumentState.intensity / 100,
-    hue: instrumentState.hue / 360,
-    seed: instrumentState.seed,
-    pointerX: pointer.x,
-    pointerY: pointer.y,
-    pointerDown: pointer.down,
-    elapsedMs: simulationTime
+    mode: from.mode,
+    intensity: from.intensity / 100,
+    hue: from.hue / 360,
+    seed: from.seed
   };
 }
 
-function setEnginePointer(x: number, y: number, down: boolean) {
-  pointer.x = x;
-  pointer.y = y;
-  pointer.down = down;
-  wasm.set_pointer(x, y, down ? 1 : 0);
+function frameParams(size: { width: number; height: number }): EngineParams {
+  const params = engineParams(state);
+
+  return {
+    ...params,
+    ...size,
+    intensity: params.intensity * (1 + pulse.bass * 0.55),
+    pointerX: pointer.x,
+    pointerY: pointer.y,
+    pointerDown: pointer.down,
+    elapsedMs: clock
+  };
 }
 
-/**
- * Request a frame from the pool.
- *
- * At most one frame is in flight. A request that arrives meanwhile is folded
- * into a single follow-up render taken with whatever the state is by then, so a
- * burst of slider or pointer events never builds a backlog.
- */
-function requestPoolFrame(activePool: RenderPool) {
-  if (poolFrameInFlight) {
-    poolFrameQueued = true;
+function currentLook(): Look {
+  return {
+    glow: Math.min(1.6, (state.glow / 100) * (1 + pulse.bass * 1.1)),
+    scene: `${state.mode}:${state.seed}`
+  };
+}
+
+function currentScale(): number {
+  if (state.quality !== "auto") {
+    return TIER_SCALES[state.quality];
+  }
+
+  return isPlaying ? playbackScale : STILL_SCALE;
+}
+
+function paint() {
+  const params = frameParams(resolutionForScale(currentScale()));
+  const look = currentLook();
+
+  if (!pool) {
+    const started = performance.now();
+    const frame = renderWhole(engine, params);
+    measure(performance.now() - started);
+    show(frame, look);
     return;
   }
 
-  poolFrameInFlight = true;
+  // One frame in flight at a time. Requests that arrive meanwhile fold into a
+  // single follow-up with whatever the state is by then, so dragging a slider
+  // never builds a backlog.
+  if (poolBusy) {
+    poolAgain = true;
+    return;
+  }
+
+  poolBusy = true;
   const started = performance.now();
+  let failed = false;
 
-  activePool
-    .render(currentEngineParams())
+  pool
+    .render(params)
     .then((frame) => {
-      recordEngineMs(performance.now() - started);
-      lastFlux = frame.flux;
-
-      // The tier can change while a frame is in flight; a stale-sized frame is
-      // dropped and the queued follow-up renders at the new size.
-      if (frame.width === width && frame.height === height) {
-        lastMetrics = activeRenderer.draw(frame.pixels, width, height);
-      } else {
-        poolFrameQueued = true;
-      }
-
-      if (!isPlaying) {
-        updateTelemetry();
-      }
+      measure(performance.now() - started);
+      show(frame, look);
     })
     .catch(() => {
-      abandonPool("Parallel rendering stopped; continuing on a single thread.");
-      paintFrame();
+      failed = true;
+      abandonPool();
     })
     .finally(() => {
-      poolFrameInFlight = false;
+      poolBusy = false;
 
-      if (poolFrameQueued && pool) {
-        poolFrameQueued = false;
-        requestPoolFrame(pool);
+      if (poolAgain || failed) {
+        poolAgain = false;
+        paint();
       }
     });
 }
 
-function abandonPool(message: string) {
-  if (!pool) {
-    return;
-  }
+function show(frame: RenderedFrame, look: Look) {
+  metrics = renderer.draw(frame.pixels, frame.width, frame.height, look);
+  lastFlux = frame.flux;
+  framesShown += 1;
+  meters.resolution.textContent = `${frame.width}×${frame.height}`;
 
-  pool.dispose();
-  pool = null;
-  poolFrameQueued = false;
-  backendDisplay.textContent = backendLabel();
-  backendDisplay.removeAttribute("title");
-  engineMsAverage = 0;
-  setStatus(message, true);
-}
-
-function recordEngineMs(engineMs: number) {
-  engineMsAverage = engineMsAverage === 0 ? engineMs : engineMsAverage * 0.85 + engineMs * 0.15;
-}
-
-/**
- * Points the engine at a new render resolution and rebuilds everything that
- * depends on it.
- *
- * The framebuffer view has to be recreated because its byte length changes with
- * the tier, and the renderer needs its texture resized to match.
- */
-function applyScale(scale: number) {
-  const applied = wasm.set_resolution(scale);
-  width = wasm.width();
-  height = wasm.height();
-  bufferSize = width * height * 4;
-
-  validateFramebufferContract(wasm, width, height, bufferSize);
-
-  activeScale = applied;
-  framebuffer = readFramebuffer(wasm, bufferSize);
-  activeRenderer.resize(width, height);
-  resolutionDisplay.textContent = `${width}×${height}`;
-  fitCanvas();
-}
-
-/** Resolution to open on, honouring an explicit tier from the share link. */
-function initialScale(): number {
-  if (instrumentState.quality !== "auto") {
-    return TIER_SCALES[instrumentState.quality];
-  }
-
-  // Open the adaptive ladder at its floor and climb into whatever headroom the
-  // machine turns out to have. Starting higher and demoting would show every
-  // visitor a quality drop a second after load.
-  return ADAPTIVE_SCALES[0];
-}
-
-/** Tier automatic quality should be rendering at right now. */
-function autoScaleForPlayback(): number {
-  return isPlaying ? adaptiveScale : STILL_SCALE;
-}
-
-function validateFramebufferContract(
-  engine: StarforgeExports,
-  frameWidth: number,
-  frameHeight: number,
-  frameSize: number
-) {
-  const pointer = engine.framebuffer_ptr();
-
-  if (
-    !Number.isInteger(frameWidth) ||
-    !Number.isInteger(frameHeight) ||
-    frameWidth <= 0 ||
-    frameHeight <= 0 ||
-    frameWidth > engine.max_width() ||
-    frameHeight > engine.max_height()
-  ) {
-    throw new Error(`The engine returned invalid dimensions: ${frameWidth}×${frameHeight}.`);
-  }
-
-  if (pointer < 0 || pointer + frameSize > engine.memory.buffer.byteLength) {
-    throw new Error("The engine framebuffer points outside WebAssembly memory.");
-  }
-}
-
-function readFramebuffer(engine: StarforgeExports, frameSize: number) {
-  return new Uint8ClampedArray(engine.memory.buffer, engine.framebuffer_ptr(), frameSize);
-}
-
-function frame(now: number) {
   if (!isPlaying) {
-    animationFrameId = null;
-    return;
+    updateMeters();
+    finishFade();
   }
+}
 
-  const delta = now - lastPaintAt;
-
-  if (delta >= TARGET_FRAME_MS) {
-    simulationTime += Math.min(delta, 100) * (instrumentState.speed / 100);
-    lastPaintAt = now;
-    fpsAverage = fpsAverage * 0.9 + (1000 / Math.max(delta, 1)) * 0.1;
-    paintFrame();
-    considerAdaptiveScale();
-
-    if (now - lastMeterUpdate > 250) {
-      fpsDisplay.textContent = String(Math.round(fpsAverage));
-      updateTelemetry();
-      lastMeterUpdate = now;
+/** Playback redraws every frame anyway; a held frame has to run its own fade. */
+function finishFade() {
+  cancelAnimationFrame(fadeAnimation);
+  const step = () => {
+    if (!isPlaying && renderer.present()) {
+      fadeAnimation = requestAnimationFrame(step);
     }
-  }
-
-  animationFrameId = requestAnimationFrame(frame);
+  };
+  fadeAnimation = requestAnimationFrame(step);
 }
 
-/**
- * Moves the render tier when `auto` quality is selected.
- *
- * Decisions run off a smoothed engine cost over a fixed sample window, so a
- * single stalled frame — a garbage collection, a tab regaining focus — cannot
- * drop the whole instrument a tier.
- */
-function considerAdaptiveScale() {
-  if (instrumentState.quality !== "auto") {
-    return;
-  }
-
-  adaptiveSamples += 1;
-
-  if (adaptiveSamples < ADAPTIVE_SAMPLE_WINDOW) {
-    return;
-  }
-
-  adaptiveSamples = 0;
-  const budget = pool ? POOL_BUDGET_MS : ADAPTIVE_BUDGET_MS;
-  const target = nextAdaptiveScale(adaptiveScale, engineMsAverage, budget);
-
-  if (target !== adaptiveScale) {
-    const direction = target > adaptiveScale ? "Raised" : "Lowered";
-    adaptiveScale = target;
-    applyScale(target);
-    setStatus(`${direction} render quality to ${width}×${height} to hold a smooth frame rate.`);
-  }
-}
-
-function paintFrame() {
+function abandonPool() {
   if (pool) {
-    requestPoolFrame(pool);
+    pool.dispose();
+    pool = null;
+    meters.backend.textContent = backendLabel();
+    resetMeasurements();
+    say("Parallel rendering stopped, so frames now render on one thread.", true);
+  }
+}
+
+function measure(ms: number) {
+  engineMs = engineMs === 0 ? ms : engineMs * 0.85 + ms * 0.15;
+  engineSamples += 1;
+}
+
+function resetMeasurements() {
+  engineMs = 0;
+  engineSamples = 0;
+}
+
+function adaptQuality() {
+  const budget = pool ? POOL_BUDGET_MS : MAIN_BUDGET_MS;
+  const needed = engineMs > budget * 1.6 ? ADAPTIVE_SAMPLES_LATE : ADAPTIVE_SAMPLES;
+
+  if (state.quality !== "auto" || engineSamples < needed) {
     return;
   }
 
-  const engineStart = performance.now();
-  wasm.render(simulationTime);
-  recordEngineMs(performance.now() - engineStart);
-  lastFlux = wasm.flux();
+  const next = nextAdaptiveScale(playbackScale, engineMs, budget);
+  engineSamples = 0;
 
-  // WebAssembly.Memory.grow() detaches the old ArrayBuffer, so the view has to
-  // be rebuilt whenever the engine has moved its heap underneath us.
-  if (framebuffer.buffer !== wasm.memory.buffer) {
-    framebuffer = readFramebuffer(wasm, bufferSize);
+  if (next !== playbackScale) {
+    playbackScale = next;
+    resetMeasurements();
   }
-
-  lastMetrics = activeRenderer.draw(framebuffer, width, height);
 }
 
-/**
- * Mirrors engine + renderer telemetry into the meter cluster.
- *
- * Flux is read back from the Rust engine (mean per-pixel exposure of the frame
- * that was just drawn) rather than echoing the intensity slider, so it responds
- * to mode, seed, and pointer gravity as well as exposure.
- */
-function updateTelemetry() {
-  const flux = lastFlux;
-  driveAudio.setFlux(flux, instrumentState.intensity / 100);
-  fluxDisplay.textContent = Number.isFinite(flux) ? `${Math.round((flux / 1.6) * 100)}%` : "—";
-  renderDisplay.textContent = `${(engineMsAverage + lastMetrics.uploadMs + lastMetrics.drawMs).toFixed(2)} ms`;
+function startAnimation() {
+  cancelAnimationFrame(animation);
+  lastFrameAt = performance.now();
+  lastMeterAt = lastFrameAt;
+  framesShown = 0;
+  animation = requestAnimationFrame(tick);
 }
 
-function paintFrameIfPaused() {
+function tick(now: number) {
   if (!isPlaying) {
-    paintFrame();
-    updateTelemetry();
+    return;
+  }
+
+  const delta = now - lastFrameAt;
+
+  if (delta >= MIN_FRAME_MS) {
+    pulse = sound.pulse();
+    // Capped, so returning to a background tab resumes instead of leaping.
+    clock += Math.min(delta, 100) * (state.speed / 100) * (1 + pulse.bass * 1.4);
+    lastFrameAt = now;
+    paint();
+    adaptQuality();
+  }
+
+  if (now - lastMeterAt > 500) {
+    meters.fps.textContent = String(Math.round((framesShown * 1000) / (now - lastMeterAt)));
+    framesShown = 0;
+    lastMeterAt = now;
+    updateMeters();
+  }
+
+  animation = requestAnimationFrame(tick);
+}
+
+function updateMeters() {
+  sound.follow(lastFlux, state.seed);
+  meters.flux.textContent = `${Math.round((lastFlux / 1.6) * 100)}%`;
+  meters.frame.textContent = `${(engineMs + metrics.uploadMs + metrics.drawMs).toFixed(1)} ms`;
+}
+
+/** Cover the window, and give the GPU pass real display pixels to draw into. */
+function fitCanvas() {
+  const cover = Math.max(app.clientWidth / TILE_WIDTH, app.clientHeight / TILE_HEIGHT);
+  const width = Math.ceil(TILE_WIDTH * cover);
+  const height = Math.ceil(TILE_HEIGHT * cover);
+  canvas.style.width = `${width}px`;
+  canvas.style.height = `${height}px`;
+
+  // Resizing mid-recording would corrupt or end the clip.
+  if (!recording) {
+    const density = Math.min(window.devicePixelRatio || 1, 2, 2560 / width);
+    renderer.setOutputSize(even(width * density), even(height * density));
+    renderer.present();
   }
 }
 
-function applyEngineState() {
-  wasm.set_mode(instrumentState.mode);
-  wasm.set_intensity(instrumentState.intensity / 100);
-  wasm.set_hue(instrumentState.hue / 360);
-  wasm.reseed(instrumentState.seed);
+/** Video encoders reject odd dimensions. */
+function even(value: number) {
+  return Math.max(2, Math.round(value / 2) * 2);
 }
 
-function updateInstrumentState(nextState: InstrumentState, options: StateUpdateOptions = {}) {
-  const previousQuality = instrumentState.quality;
-  instrumentState = normaliseState(nextState);
-  applyEngineState();
+// --- State -------------------------------------------------------------------
 
-  if (instrumentState.quality !== previousQuality) {
-    adaptiveSamples = 0;
+function readLinkedState(): InstrumentState {
+  const linked = parseInstrumentState(window.location.search);
+  return new URLSearchParams(window.location.search).has("mode")
+    ? linked
+    : { ...linked, mode: OPENING_MODE };
+}
 
-    if (instrumentState.quality === "auto") {
-      adaptiveScale = ADAPTIVE_SCALES[0];
-      applyScale(autoScaleForPlayback());
-    } else {
-      applyScale(TIER_SCALES[instrumentState.quality]);
-    }
+/** Link to this composition, and to this exact moment when it is held. */
+function link(): string {
+  const url = new URL(window.location.href);
+  const params = isPlaying
+    ? instrumentSearchParams(state)
+    : heldSearchParams(state, clock, pointer);
+  url.search = params.toString();
+  url.hash = "";
+  return url.toString();
+}
+
+function writeLink() {
+  // Browsers throttle this call and throw past a limit; the link is a
+  // convenience, so a dropped update must not break the control being dragged.
+  try {
+    window.history.replaceState(null, "", link());
+  } catch {
+    /* the next change writes it */
+  }
+}
+
+function update(next: InstrumentState, message?: string) {
+  const previous = state;
+  state = normaliseState(next);
+
+  if (state.mode !== previous.mode || state.quality !== previous.quality) {
+    // Scenes differ widely in cost, so old measurements say nothing.
+    resetMeasurements();
   }
 
   syncControls();
-  paintFrame();
-  updateTelemetry();
+  writeLink();
+  paint();
 
-  if (options.syncUrl !== false) {
-    writeUrlState();
-  }
-
-  if (options.announce) {
-    setStatus(options.announce);
+  if (message) {
+    say(message);
   }
 }
 
-function readUrlState(): InstrumentState {
-  return parseInstrumentState(window.location.search);
+/** Note the current composition, so a jump away from it can be undone. */
+function remember() {
+  undoStack.push(state);
+
+  if (undoStack.length > UNDO_LIMIT) {
+    undoStack.shift();
+  }
+
+  undoButton.disabled = false;
 }
 
-function stateUrl() {
-  const url = new URL(window.location.href);
-  url.search = "";
-  url.hash = "";
-  url.search = instrumentSearchParams(instrumentState).toString();
-  return url;
-}
+function undo() {
+  const previous = undoStack.pop();
 
-function writeUrlState() {
-  const url = stateUrl();
-  window.history.replaceState(null, "", url);
+  if (previous) {
+    undoButton.disabled = undoStack.length === 0;
+    update({ ...previous, quality: state.quality }, "Back to the previous composition.");
+  }
 }
 
 function syncControls() {
-  intensityInput.value = String(instrumentState.intensity);
-  intensityOutput.value = `${instrumentState.intensity}%`;
-  intensityInput.setAttribute("aria-valuetext", `${instrumentState.intensity} percent`);
-  speedInput.value = String(instrumentState.speed);
-  speedOutput.value = `${instrumentState.speed}%`;
-  speedInput.setAttribute("aria-valuetext", `${instrumentState.speed} percent`);
-  hueInput.value = String(instrumentState.hue);
-  hueOutput.value = `${instrumentState.hue}°`;
-  hueInput.setAttribute("aria-valuetext", `${instrumentState.hue} degrees`);
-  qualitySelect.value = instrumentState.quality;
-  seedInput.value = String(instrumentState.seed);
+  for (const { key, input, output, unit, spoken } of sliders) {
+    input.value = String(state[key]);
+    output.value = `${state[key]}${unit}`;
+    input.setAttribute("aria-valuetext", `${state[key]} ${spoken}`);
+  }
+
+  seedInput.value = String(state.seed);
+  qualitySelect.value = state.quality;
+  element("#scene-name").textContent = MODES[state.mode];
+  element("#scene-note").textContent = MODE_NOTES[state.mode];
   canvas.setAttribute(
     "aria-label",
-    `Interactive Rust-generated ${MODES[instrumentState.mode]} starfield, seed ${instrumentState.seed}`
+    `${MODES[state.mode]}, seed ${state.seed}. ${MODE_NOTES[state.mode]}.`
   );
 
-  modeButtons.forEach((button) => {
-    const active = Number(button.dataset.mode) === instrumentState.mode;
-    button.classList.toggle("active", active);
+  document.querySelectorAll<HTMLButtonElement>(".mode-button").forEach((button) => {
+    const active = Number(button.dataset.mode) === state.mode;
+
+    if (active && button.getAttribute("aria-pressed") !== "true") {
+      reveal(button);
+    }
+
+    button.setAttribute("aria-pressed", String(active));
+  });
+
+  document.querySelectorAll<HTMLButtonElement>("[data-preset]").forEach((button) => {
+    const preset = PRESETS.find((candidate) => candidate.id === button.dataset.preset);
+    const active =
+      preset !== undefined &&
+      (Object.keys(preset.state) as Array<keyof typeof preset.state>).every(
+        (key) => preset.state[key] === state[key]
+      );
     button.setAttribute("aria-pressed", String(active));
   });
 }
 
+/** Scroll the strip only; `scrollIntoView` could move the whole page. */
+function reveal(button: HTMLElement) {
+  const strip = element("#scenes");
+  strip.scrollTo({
+    left: button.offsetLeft - (strip.clientWidth - button.offsetWidth) / 2,
+    // Jump on load; glide once the page is in use.
+    behavior: reducedMotion.matches || app.ariaBusy === "true" ? "auto" : "smooth"
+  });
+}
+
 function selectMode(mode: number) {
-  if (mode < 0 || mode >= MODES.length || mode === instrumentState.mode) {
+  if (mode !== state.mode) {
+    remember();
+    update({ ...state, mode });
+  }
+
+  restartTour();
+}
+
+function randomSeed(): number {
+  return crypto.getRandomValues(new Uint32Array(1))[0];
+}
+
+function shuffle() {
+  const seed = randomSeed();
+  remember();
+  update({ ...state, seed }, `Seed ${seed}.`);
+}
+
+function applySeed() {
+  const seed = boundedInteger(seedInput.value, 0, MAX_SEED, state.seed);
+
+  if (seed !== state.seed) {
+    remember();
+  }
+
+  update({ ...state, seed });
+}
+
+// --- Playback ----------------------------------------------------------------
+
+function setPlaying(next: boolean, message?: string) {
+  if (next === isPlaying) {
     return;
   }
 
-  updateInstrumentState(
-    { ...instrumentState, mode },
-    { announce: `${MODES[mode]} field selected.` }
-  );
-}
-
-function applySeedInput() {
-  const seed = boundedInteger(seedInput.value, 0, MAX_SEED, instrumentState.seed);
-  updateInstrumentState({ ...instrumentState, seed }, { announce: `System seed ${seed} loaded.` });
-}
-
-function randomiseSeed() {
-  const values = new Uint32Array(1);
-  window.crypto.getRandomValues(values);
-  const seed = values[0] ?? DEFAULT_STATE.seed;
-  updateInstrumentState(
-    { ...instrumentState, seed },
-    { announce: `New system seed ${seed} generated.` }
-  );
-}
-
-function setPlaying(nextPlaying: boolean, message?: string) {
-  if (nextPlaying === isPlaying) {
-    return;
-  }
-
-  isPlaying = nextPlaying;
+  isPlaying = next;
+  pulse = { bass: 0, level: 0 };
+  resetMeasurements();
 
   if (isPlaying) {
     startAnimation();
-  } else if (animationFrameId !== null) {
-    cancelAnimationFrame(animationFrameId);
-    animationFrameId = null;
-    fpsDisplay.textContent = "—";
+  } else {
+    cancelAnimationFrame(animation);
+    meters.fps.textContent = "–";
+    stopTour();
+    // Settle on what a link can carry, so the held frame and its link match.
+    clock = Math.round(clock);
+    pointer = { ...heldPointer(pointer.x, pointer.y), down: false };
   }
 
-  if (instrumentState.quality === "auto") {
-    adaptiveSamples = 0;
-    const target = autoScaleForPlayback();
+  paint();
+  syncPlayback();
+  writeLink();
 
-    if (target !== activeScale) {
-      applyScale(target);
-    }
+  if (message) {
+    say(message);
+  }
+}
+
+function syncPlayback() {
+  element("#playback-label").textContent = isPlaying ? "Pause" : "Play";
+}
+
+function toggleTour() {
+  if (tourTimer !== 0) {
+    stopTour();
+    say("Tour ended.");
+    return;
   }
 
-  paintFrame();
-  updateTelemetry();
-  syncPlaybackUi();
-  setStatus(message ?? (isPlaying ? "Drive resumed." : "Drive paused on the current frame."));
+  setPlaying(true);
+  tourButton.setAttribute("aria-pressed", "true");
+  tourTimer = window.setInterval(tourStep, TOUR_MS);
+  tourStep();
+  say("Touring every scene. Press T to stop.");
 }
 
-function startAnimation() {
-  if (animationFrameId !== null) {
-    cancelAnimationFrame(animationFrameId);
+function tourStep() {
+  const mode = neighbourMode(state.mode, 1);
+  update({ ...state, mode, seed: randomSeed(), hue: 0 });
+}
+
+function stopTour() {
+  window.clearInterval(tourTimer);
+  tourTimer = 0;
+  tourButton.setAttribute("aria-pressed", "false");
+}
+
+/** A scene picked by hand gets its full stay before the tour moves on. */
+function restartTour() {
+  if (tourTimer !== 0) {
+    window.clearInterval(tourTimer);
+    tourTimer = window.setInterval(tourStep, TOUR_MS);
   }
-
-  lastPaintAt = performance.now();
-  animationFrameId = requestAnimationFrame(frame);
 }
 
-function syncPlaybackUi() {
-  playbackLabel.textContent = isPlaying ? "Pause" : "Play";
-  playbackButton.setAttribute("aria-label", isPlaying ? "Pause animation" : "Play animation");
-  playbackButton.removeAttribute("aria-pressed");
-  motionDisplay.textContent = isPlaying ? "Cruising" : "Paused";
-  app.classList.toggle("is-paused", !isPlaying);
-}
-
-async function copyShareLink() {
-  const url = stateUrl().toString();
-  writeUrlState();
-
+async function toggleFullscreen() {
   try {
-    if (navigator.clipboard?.writeText) {
-      await navigator.clipboard.writeText(url);
-    } else {
-      fallbackCopy(url);
-    }
-
-    setStatus("Share link copied. It preserves mode, intensity, seed, and speed.");
+    await (document.fullscreenElement ? document.exitFullscreen() : app.requestFullscreen());
   } catch {
-    try {
-      fallbackCopy(url);
-      setStatus("Share link copied. It preserves mode, intensity, seed, and speed.");
-    } catch {
-      setStatus("The link could not be copied automatically. Copy it from the address bar.", true);
+    say("This browser would not change fullscreen.", true);
+  }
+}
+
+// --- Sound -------------------------------------------------------------------
+
+async function selectSound(source: SoundSource, track?: File) {
+  try {
+    await sound.select(source, track);
+    const follows = (what: string) =>
+      isPlaying ? `The picture follows ${what}.` : `Press Play and the picture follows ${what}.`;
+
+    if (sound.source === source) {
+      say(
+        {
+          off: "Sound off.",
+          synth: "Synth on, voiced by the seed and the picture.",
+          mic: `Listening. ${follows("the microphone")}`,
+          track: `Playing ${track?.name ?? "your track"}. ${follows("the bass")}`
+        }[source]
+      );
     }
+  } catch (error) {
+    const refused = error instanceof DOMException && error.name === "NotAllowedError";
+    say(refused ? "Microphone access was not allowed." : describe(error), true);
   }
+
+  pulse = { bass: 0, level: 0 };
+  document.querySelectorAll<HTMLButtonElement>("[data-sound]").forEach((button) => {
+    button.setAttribute("aria-pressed", String(button.dataset.sound === sound.source));
+  });
 }
 
-function fallbackCopy(value: string) {
-  const input = document.createElement("textarea");
-  input.value = value;
-  input.setAttribute("readonly", "");
-  input.style.position = "fixed";
-  input.style.opacity = "0";
-  document.body.append(input);
-  input.select();
-  const copied = document.execCommand("copy");
-  input.remove();
+// --- Saving ------------------------------------------------------------------
 
-  if (!copied) {
-    throw new Error("Legacy clipboard copy failed.");
-  }
-}
-
-/**
- * Exports the current composition as a PNG rendered natively at export scale.
- *
- * Earlier releases upscaled the on-screen canvas, so the saved file carried the
- * preview tier's detail stretched over four times the pixels. Re-rendering the
- * same state through the engine at `EXPORT_SCALE` produces genuinely new
- * samples, and costs one frame rather than a sustained frame-rate hit because
- * the tier is restored immediately afterwards.
- */
-async function exportPng() {
-  exportButton.disabled = true;
-  const { width: exportWidth, height: exportHeight } = resolutionForScale(EXPORT_SCALE);
-  setStatus(`Rendering a native ${exportWidth}×${exportHeight} PNG…`);
+async function copyLink() {
+  const url = link();
 
   try {
-    // Yield once so the status update paints before any rendering starts.
-    await new Promise((resolve) => window.setTimeout(resolve, 0));
+    await navigator.clipboard.writeText(url);
+    say(isPlaying ? "Link copied." : "Link copied. It opens on this exact frame.");
+  } catch {
+    writeLink();
+    say("The link could not be copied. It is in the address bar.", true);
+  }
+}
 
-    const image = await renderExportImage();
-    const exportCanvas = document.createElement("canvas");
-    exportCanvas.width = image.width;
-    exportCanvas.height = image.height;
-    const exportContext = exportCanvas.getContext("2d", { alpha: false });
+async function exportImage() {
+  if (exportButton.disabled) {
+    return;
+  }
 
-    if (!exportContext) {
-      throw new Error("Export canvas unavailable.");
-    }
+  const { width, height } = exportFormat(formatSelect.value);
+  // Fixed now: the picture keeps moving while a large still renders.
+  const params = frameParams({ width, height });
+  const look = currentLook();
+  const name = `starforge-${MODES[state.mode].toLowerCase()}-${state.seed}-${width}x${height}.png`;
+  exportButton.disabled = true;
+  say(`Rendering ${width} × ${height}…`);
 
-    exportContext.putImageData(image, 0, 0);
-
-    const blob = await canvasBlob(exportCanvas);
-    const downloadUrl = URL.createObjectURL(blob);
-    const link = document.createElement("a");
-    link.href = downloadUrl;
-    link.download = `starforge-${MODES[instrumentState.mode].toLowerCase()}-${instrumentState.seed}.png`;
-    document.body.append(link);
-    link.click();
-    link.remove();
-    window.setTimeout(() => URL.revokeObjectURL(downloadUrl), 1000);
-    setStatus(`PNG exported at a native ${exportCanvas.width}×${exportCanvas.height}.`);
+  try {
+    // Let the message paint before any work that might hold this thread.
+    await new Promise((resolve) => window.setTimeout(resolve, 20));
+    const frame = await renderStill(params);
+    save(await finishStill(frame, look), name);
+    say(`Saved ${width} × ${height}.`);
   } catch (error) {
-    const detail = error instanceof Error ? error.message : "Unknown export error.";
-    setStatus(`PNG export failed: ${detail}`, true);
+    say(`The image could not be saved: ${describe(error)}`, true);
   } finally {
     exportButton.disabled = false;
   }
 }
 
-/**
- * Render the current composition at export resolution.
- *
- * With the pool this happens entirely off the main thread and never touches the
- * on-screen canvas: the visible frame keeps animating at its own tier while the
- * workers produce the export. The single-threaded fallback has to borrow the
- * main engine instead, retargeting it and then restoring the preview tier —
- * including on failure, so a thrown error cannot strand the instrument at
- * export resolution.
- */
-async function renderExportImage(): Promise<ImageData> {
+async function renderStill(params: EngineParams): Promise<RenderedFrame> {
   if (pool) {
     try {
-      const frame = await pool.render(currentEngineParams(EXPORT_SCALE));
-      const image = new ImageData(frame.width, frame.height);
-      image.data.set(frame.pixels);
-      return image;
+      const frame = await pool.render(params);
+      // The pool reuses its buffer for the next frame.
+      return { ...frame, pixels: frame.pixels.slice() };
     } catch {
-      abandonPool("Parallel rendering stopped; exporting on a single thread.");
+      abandonPool();
     }
   }
 
-  const restoreScale = activeScale;
+  return renderWhole(engine, params);
+}
+
+/** Put a still through the same bloom and grade as the screen, then encode it. */
+async function finishStill(frame: RenderedFrame, look: Look): Promise<Blob> {
+  const target = document.createElement("canvas");
+  const still = createRenderer(target);
 
   try {
-    applyScale(EXPORT_SCALE);
-    wasm.render(simulationTime);
-    const image = new ImageData(width, height);
-    image.data.set(readFramebuffer(wasm, width * height * 4));
-    return image;
+    still.setOutputSize(frame.width, frame.height);
+    still.draw(frame.pixels, frame.width, frame.height, look);
+    // Must directly follow the draw: a WebGL canvas may be cleared once this
+    // task ends, but `toBlob` captures its pixels before returning.
+    return await new Promise<Blob>((resolve, reject) => {
+      target.toBlob(
+        (blob) => (blob ? resolve(blob) : reject(new Error("the browser returned no image."))),
+        "image/png"
+      );
+    });
   } finally {
-    applyScale(restoreScale);
-    paintFrame();
+    still.destroy();
   }
 }
 
-function canvasBlob(source: HTMLCanvasElement) {
-  return new Promise<Blob>((resolve, reject) => {
-    source.toBlob((blob) => {
-      if (blob) {
-        resolve(blob);
+function save(blob: Blob, name: string) {
+  const url = URL.createObjectURL(blob);
+  const anchor = document.createElement("a");
+  anchor.href = url;
+  anchor.download = name;
+  anchor.click();
+  window.setTimeout(() => URL.revokeObjectURL(url), 10_000);
+}
+
+async function toggleRecording() {
+  if (recording) {
+    recording.stop();
+    return;
+  }
+
+  try {
+    recording = startRecording(canvas, sound.recordingTracks());
+  } catch (error) {
+    say(describe(error), true);
+    return;
+  }
+
+  const label = recordButton.querySelector("[data-label]");
+  const started = performance.now();
+  const showTime = () => {
+    if (label) {
+      label.textContent = `Stop, ${Math.round((performance.now() - started) / 1000)} s`;
+    }
+  };
+  const timer = window.setInterval(showTime, 500);
+  const name = `starforge-${MODES[state.mode].toLowerCase()}-${state.seed}`;
+  showTime();
+  recordButton.setAttribute("aria-pressed", "true");
+  setPlaying(true);
+  say("Recording, for up to a minute. Press V to stop.");
+
+  try {
+    const { blob, extension } = await recording.done;
+    save(blob, `${name}.${extension}`);
+    say("Video saved.");
+  } catch (error) {
+    say(`The recording failed: ${describe(error)}`, true);
+  } finally {
+    window.clearInterval(timer);
+    recording = null;
+    recordButton.setAttribute("aria-pressed", "false");
+    if (label) {
+      label.textContent = "Record video";
+    }
+    fitCanvas();
+  }
+}
+
+function keep() {
+  const saved = vault.add(state, clock, pointer);
+  syncVault();
+  say(
+    saved
+      ? `${MODES[state.mode]} kept in the vault.`
+      : "Kept for this visit only: this browser is blocking storage.",
+    !saved
+  );
+}
+
+function syncVault() {
+  const list = element("#vault");
+  const entries = vault.list();
+  element("#vault-empty").hidden = entries.length > 0;
+  list.replaceChildren(
+    ...entries.map((entry) => {
+      const name = `${MODES[entry.state.mode]}, seed ${entry.state.seed}`;
+      const item = document.createElement("li");
+      const open = document.createElement("button");
+      open.type = "button";
+      open.className = "open";
+      open.title = name;
+      open.setAttribute("aria-label", `Open ${name}`);
+      const picture = document.createElement("canvas");
+      drawThumbnail(picture, entry.state, entry.heldMs);
+      open.append(picture);
+      open.addEventListener("click", () => {
+        remember();
+        clock = entry.heldMs;
+        pointer = { ...entry.pointer, down: false };
+        update({ ...entry.state, quality: state.quality }, `${name}.`);
+      });
+
+      const remove = document.createElement("button");
+      remove.type = "button";
+      remove.className = "remove";
+      remove.textContent = "×";
+      remove.setAttribute("aria-label", `Remove ${name} from the vault`);
+      remove.addEventListener("click", () => {
+        vault.remove(entry.query);
+        syncVault();
+        element<HTMLButtonElement>("#keep").focus();
+      });
+      item.append(open, remove);
+      return item;
+    })
+  );
+}
+
+// --- Input -------------------------------------------------------------------
+
+function listen() {
+  window.addEventListener("resize", fitCanvas, { passive: true });
+  window.addEventListener("popstate", () => update(readLinkedState()));
+
+  canvas.addEventListener("pointermove", (event) => steer(event));
+  canvas.addEventListener("pointerdown", (event) => {
+    canvas.setPointerCapture(event.pointerId);
+    steer(event, true);
+  });
+  canvas.addEventListener("pointerup", (event) => steer(event, false));
+  canvas.addEventListener("pointercancel", releasePointer);
+  canvas.addEventListener("pointerleave", () => {
+    if (!pointer.down) {
+      releasePointer();
+    }
+  });
+
+  for (const { key, input, min, max } of sliders) {
+    input.addEventListener("input", () => {
+      update({ ...state, [key]: boundedInteger(input.value, min, max, state[key]) });
+    });
+  }
+
+  seedInput.addEventListener("change", applySeed);
+  qualitySelect.addEventListener("change", () => {
+    playbackScale = ADAPTIVE_SCALES[0];
+    update({ ...state, quality: qualitySelect.value as QualityTier });
+  });
+
+  const clicks: Record<string, () => void> = {
+    "#panel-toggle": () => togglePanel(),
+    "#previous": () => selectMode(neighbourMode(state.mode, -1)),
+    "#next": () => selectMode(neighbourMode(state.mode, 1)),
+    "#playback": () => setPlaying(!isPlaying),
+    "#shuffle": shuffle,
+    "#undo": undo,
+    "#tour": toggleTour,
+    "#fullscreen": () => void toggleFullscreen(),
+    "#export-png": () => void exportImage(),
+    "#record": () => void toggleRecording(),
+    "#copy-link": () => void copyLink(),
+    "#keep": keep
+  };
+
+  for (const [selector, action] of Object.entries(clicks)) {
+    element(selector).addEventListener("click", action);
+  }
+
+  document.querySelectorAll<HTMLButtonElement>("[data-sound]").forEach((button) => {
+    button.addEventListener("click", () => {
+      const source = button.dataset.sound as SoundSource;
+
+      if (source === "track") {
+        trackInput.click();
       } else {
-        reject(new Error("The browser returned an empty image."));
+        void selectSound(source);
       }
-    }, "image/png");
+    });
+  });
+  trackInput.addEventListener("change", () => {
+    const file = trackInput.files?.[0];
+    // Cleared so that choosing the same file again still counts as a change.
+    trackInput.value = "";
+
+    if (file) {
+      void selectSound("track", file);
+    }
+  });
+
+  // A mouse click leaves focus on the button, where the shortcuts would stay
+  // suspended and Space would press it again. Keyboard activation (detail 0)
+  // keeps focus where it is.
+  app.addEventListener("click", (event) => {
+    if (event.detail > 0 && event.target instanceof Element) {
+      event.target.closest<HTMLButtonElement>("button")?.blur();
+    }
+  });
+
+  document.addEventListener("fullscreenchange", () => {
+    const full = document.fullscreenElement === app;
+    element("#fullscreen-label").textContent = full ? "Exit" : "Fullscreen";
+    fullscreenButton.setAttribute("aria-pressed", String(full));
+    fitCanvas();
+  });
+  document.addEventListener("keydown", handleShortcut);
+
+  reducedMotion.addEventListener("change", (event) => {
+    if (event.matches) {
+      setPlaying(false, "Paused, because your system now asks for reduced motion.");
+    }
   });
 }
 
-async function toggleFullscreen() {
-  try {
-    if (document.fullscreenElement) {
-      await document.exitFullscreen();
-    } else {
-      await app.requestFullscreen();
-    }
-  } catch {
-    setStatus("Fullscreen could not be changed in this browser.", true);
+/**
+ * Map a pointer position to the engine's field units.
+ *
+ * A held frame only follows a drag. Otherwise reaching for a button would
+ * change the picture you paused to save.
+ */
+function steer(event: PointerEvent, down = pointer.down) {
+  const box = canvas.getBoundingClientRect();
+
+  if (box.width === 0 || box.height === 0) {
+    return;
+  }
+
+  const x = ((event.clientX - box.left) / box.width - 0.5) * 2 * (TILE_WIDTH / TILE_HEIGHT);
+  const y = ((event.clientY - box.top) / box.height - 0.5) * 2;
+
+  if (isPlaying) {
+    pointer = { x, y, down };
+    return;
+  }
+
+  if (event.buttons !== 0) {
+    pointer = { ...heldPointer(x, y), down: false };
+    paint();
+  } else if (event.type === "pointerup") {
+    writeLink();
   }
 }
 
-function syncFullscreenUi() {
-  const fullscreen = document.fullscreenElement === app;
-  fullscreenLabel.textContent = fullscreen ? "Exit full" : "Fullscreen";
-  fullscreenButton.setAttribute("aria-pressed", String(fullscreen));
-  fullscreenButton.setAttribute("aria-label", fullscreen ? "Exit fullscreen" : "Enter fullscreen");
+/** The pointer has gone: a moving picture drifts home, a held one stays put. */
+function releasePointer() {
+  if (isPlaying) {
+    pointer = { x: 0, y: 0, down: false };
+  }
 }
 
-function handleKeyboardShortcut(event: KeyboardEvent) {
+function togglePanel(open = panel.hidden) {
+  panel.hidden = !open;
+  panelToggle.setAttribute("aria-expanded", String(open));
+}
+
+function handleShortcut(event: KeyboardEvent) {
+  if (event.key === "Escape" && !panel.hidden && panel.contains(document.activeElement)) {
+    togglePanel(false);
+    panelToggle.focus();
+    return;
+  }
+
   if (
     event.metaKey ||
     event.ctrlKey ||
@@ -1008,83 +1110,47 @@ function handleKeyboardShortcut(event: KeyboardEvent) {
   }
 
   const key = event.key.toLowerCase();
+  const scene = "1234567890-=".indexOf(key);
+  const actions: Record<string, () => void> = {
+    " ": () => setPlaying(!isPlaying),
+    "[": () => selectMode(neighbourMode(state.mode, -1)),
+    "]": () => selectMode(neighbourMode(state.mode, 1)),
+    p: () => togglePanel(),
+    r: shuffle,
+    z: undo,
+    t: toggleTour,
+    c: () => void copyLink(),
+    e: () => void exportImage(),
+    v: () => void toggleRecording(),
+    s: keep,
+    f: () => void toggleFullscreen(),
+    m: () => void selectSound(sound.source === "off" ? "synth" : "off")
+  };
+  const action = scene >= 0 ? () => selectMode(scene) : actions[key];
 
-  if (key === " " || key === "spacebar") {
+  if (action && !event.repeat) {
     event.preventDefault();
-    setPlaying(!isPlaying);
-  } else if (key === "r") {
-    event.preventDefault();
-    randomiseSeed();
-  } else if (key === "c") {
-    event.preventDefault();
-    void copyShareLink();
-  } else if (key === "e") {
-    event.preventDefault();
-    void exportPng();
-  } else if (key === "f") {
-    event.preventDefault();
-    void toggleFullscreen();
-  } else if (/^[1-9]$/.test(key)) {
-    event.preventDefault();
-    selectMode(Number(key) - 1);
-  } else if (key === "0") {
-    event.preventDefault();
-    selectMode(9);
-  } else if (key === "-" || key === "_") {
-    event.preventDefault();
-    selectMode(10);
-  } else if (key === "=" || key === "+") {
-    event.preventDefault();
-    selectMode(11);
-  } else if (key === "m") {
-    event.preventDefault();
-    driveAudio.setMuted(!driveAudio.muted);
-    syncDriveAudioUi();
-    setStatus(driveAudio.muted ? "Drive audio off." : "Drive audio following flux.");
+    action();
   }
 }
 
-function syncDriveAudioUi() {
-  driveAudioLabel.textContent = driveAudio.muted ? "Audio off" : "Audio on";
-  driveAudioButton.setAttribute("aria-pressed", String(!driveAudio.muted));
+// --- Messages ----------------------------------------------------------------
+
+function say(message: string, isError = false) {
+  statusLine.textContent = message;
+  statusLine.classList.toggle("is-error", isError);
+  statusLine.classList.remove("is-quiet");
+  window.clearTimeout(quietTimer);
+  quietTimer = window.setTimeout(() => statusLine.classList.add("is-quiet"), isError ? 9000 : 4500);
 }
 
-function sendPointer(event: PointerEvent) {
-  const rect = canvas.getBoundingClientRect();
-
-  if (rect.width === 0 || rect.height === 0) {
-    return;
-  }
-
-  const x = ((event.clientX - rect.left) / rect.width - 0.5) * 2 * (width / height);
-  const y = ((event.clientY - rect.top) / rect.height - 0.5) * 2;
-  setEnginePointer(x, y, pointerDown);
-  paintFrameIfPaused();
-}
-
-function resetPointer() {
-  pointerDown = false;
-  setEnginePointer(0, 0, false);
-  paintFrameIfPaused();
-}
-
-function fitCanvas() {
-  if (width === 0 || height === 0) {
-    return;
-  }
-
-  const scale = Math.max(app.clientWidth / width, app.clientHeight / height);
-  canvas.style.width = `${Math.ceil(width * scale)}px`;
-  canvas.style.height = `${Math.ceil(height * scale)}px`;
-}
-
-function setStatus(message: string, isError = false) {
-  statusDisplay.textContent = message;
-  statusDisplay.classList.toggle("is-error", isError);
-}
-
-function showFatalError(message: string) {
+function fail(message: string) {
   app.setAttribute("aria-busy", "false");
   app.classList.add("engine-failed");
-  setStatus(message, true);
+  statusLine.textContent = message;
+  statusLine.classList.add("is-error");
+}
+
+function describe(error: unknown) {
+  return error instanceof Error ? error.message : String(error);
 }
