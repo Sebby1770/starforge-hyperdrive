@@ -7,8 +7,11 @@ mod classic;
 mod fastmath;
 mod lane;
 mod scenes;
+#[cfg(any(not(target_arch = "wasm32"), target_feature = "simd128"))]
+mod vector;
 
 use core::ops::Range;
+use core::ptr::addr_of_mut;
 
 use fastmath::clamp;
 use lane::{Bits, Lane, Widest};
@@ -28,11 +31,11 @@ const MAX_HEIGHT: usize = TILE_HEIGHT * MAX_SCALE as usize;
 const CHANNELS: usize = 4;
 const MAX_BUFFER_LEN: usize = MAX_WIDTH * MAX_HEIGHT * CHANNELS;
 
-/// Number of distinct field equations and palettes the engine exposes.
-const MODE_COUNT: u32 = scenes::FIRST_SCENE + scenes::SCENE_COUNT;
+/// Number of distinct pictures the engine can draw.
+pub const MODE_COUNT: u32 = scenes::FIRST_SCENE + scenes::SCENE_COUNT;
 
-/// Largest frame edge `set_frame` accepts.
-const MAX_FRAME_EDGE: u32 = 8192;
+/// Largest frame edge the engine accepts.
+pub const MAX_FRAME_EDGE: u32 = 8192;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct RenderState {
@@ -58,6 +61,77 @@ const DEFAULT_STATE: RenderState = RenderState {
     width: TILE_WIDTH * DEFAULT_SCALE as usize,
     height: TILE_HEIGHT * DEFAULT_SCALE as usize,
 };
+
+/// The limits on every setting, shared by the exported setters and `Picture`.
+impl RenderState {
+    fn set_pointer(&mut self, x: f32, y: f32, down: bool) {
+        self.pointer_x = clamp(x, -2.0, 2.0);
+        self.pointer_y = clamp(y, -2.0, 2.0);
+        self.pointer_down = if down { 1.0 } else { 0.0 };
+    }
+
+    fn set_mode(&mut self, mode: u32) {
+        self.mode = mode % MODE_COUNT;
+    }
+
+    fn set_intensity(&mut self, value: f32) {
+        self.intensity = clamp(value, 0.15, 1.35);
+    }
+
+    fn set_hue(&mut self, value: f32) {
+        self.hue = clamp(value, 0.0, 1.0);
+    }
+
+    fn set_frame(&mut self, width: u32, height: u32) {
+        self.width = width.clamp(1, MAX_FRAME_EDGE) as usize;
+        self.height = height.clamp(1, MAX_FRAME_EDGE) as usize;
+    }
+}
+
+/// A picture to draw, for Rust programs that link the engine instead of loading
+/// its WebAssembly build.
+///
+/// Settings outside the engine's ranges are clamped, as the exported setters
+/// clamp them.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Picture {
+    pub width: u32,
+    pub height: u32,
+    /// Which picture, below `MODE_COUNT`.
+    pub mode: u32,
+    pub seed: u32,
+    /// `0.15..=1.35`.
+    pub intensity: f32,
+    /// Turns of the palette, `0.0..=1.0`.
+    pub hue: f32,
+    /// Pointer position in field units, `-2.0..=2.0`, with 0 at the centre.
+    pub pointer: [f32; 2],
+    pub pointer_down: bool,
+}
+
+impl Picture {
+    /// Draw `rows` as they look at `elapsed_ms` into `out`, as RGBA, and return
+    /// their summed exposure.
+    ///
+    /// A pixel depends only on its own position and these settings, so rows may
+    /// be drawn in any order and on any thread.
+    ///
+    /// # Panics
+    ///
+    /// If `rows` leaves the frame, or `out` is not exactly their size.
+    pub fn draw_rows(&self, elapsed_ms: f32, rows: Range<usize>, out: &mut [u8]) -> f32 {
+        let mut state = DEFAULT_STATE;
+        state.set_frame(self.width, self.height);
+        state.set_mode(self.mode);
+        state.set_intensity(self.intensity);
+        state.set_hue(self.hue);
+        state.set_pointer(self.pointer[0], self.pointer[1], self.pointer_down);
+        state.seed = self.seed;
+        assert!(rows.start <= rows.end && rows.end <= state.height);
+        assert_eq!(out.len(), rows.len() * state.width * CHANNELS);
+        render_rows(out, elapsed_ms, state, rows.start, rows.end, rows.start)
+    }
+}
 
 /// Sized for `MAX_SCALE`, so `set_resolution` only ever hands the renderer a
 /// prefix of a buffer that already exists. The array lives in `.bss`, which
@@ -122,23 +196,21 @@ pub extern "C" fn framebuffer_ptr() -> *const u8 {
 #[unsafe(no_mangle)]
 pub extern "C" fn set_pointer(x: f32, y: f32, down: u32) {
     unsafe {
-        STATE.pointer_x = clamp(x, -2.0, 2.0);
-        STATE.pointer_y = clamp(y, -2.0, 2.0);
-        STATE.pointer_down = if down == 0 { 0.0 } else { 1.0 };
+        (*addr_of_mut!(STATE)).set_pointer(x, y, down != 0);
     }
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn set_mode(mode: u32) {
     unsafe {
-        STATE.mode = mode % MODE_COUNT;
+        (*addr_of_mut!(STATE)).set_mode(mode);
     }
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn set_intensity(value: f32) {
     unsafe {
-        STATE.intensity = clamp(value, 0.15, 1.35);
+        (*addr_of_mut!(STATE)).set_intensity(value);
     }
 }
 
@@ -153,7 +225,7 @@ pub extern "C" fn reseed(value: u32) {
 #[unsafe(no_mangle)]
 pub extern "C" fn set_hue(value: f32) {
     unsafe {
-        STATE.hue = clamp(value, 0.0, 1.0);
+        (*addr_of_mut!(STATE)).set_hue(value);
     }
 }
 
@@ -162,9 +234,8 @@ pub extern "C" fn render(elapsed_ms: f32) {
     let state = unsafe { STATE };
     let rows = state.height.min(strip_capacity(state.width));
     let len = state.width * rows * CHANNELS;
-    let framebuffer = unsafe {
-        core::slice::from_raw_parts_mut(core::ptr::addr_of_mut!(FRAMEBUFFER) as *mut u8, len)
-    };
+    let framebuffer =
+        unsafe { core::slice::from_raw_parts_mut(addr_of_mut!(FRAMEBUFFER) as *mut u8, len) };
 
     let total = render_rows(framebuffer, elapsed_ms, state, 0, rows, 0);
     let flux = total / (state.width * rows) as f32;
@@ -191,9 +262,8 @@ pub extern "C" fn render_band(elapsed_ms: f32, y_start: u32, y_end: u32) -> f32 
     let state = unsafe { STATE };
     let rows = state.height.min(strip_capacity(state.width));
     let len = state.width * rows * CHANNELS;
-    let framebuffer = unsafe {
-        core::slice::from_raw_parts_mut(core::ptr::addr_of_mut!(FRAMEBUFFER) as *mut u8, len)
-    };
+    let framebuffer =
+        unsafe { core::slice::from_raw_parts_mut(addr_of_mut!(FRAMEBUFFER) as *mut u8, len) };
 
     let end = (y_end as usize).min(rows);
     let start = (y_start as usize).min(end);
@@ -222,8 +292,7 @@ fn strip_capacity(width: usize) -> usize {
 #[unsafe(no_mangle)]
 pub extern "C" fn set_frame(width: u32, height: u32) {
     unsafe {
-        STATE.width = width.clamp(1, MAX_FRAME_EDGE) as usize;
-        STATE.height = height.clamp(1, MAX_FRAME_EDGE) as usize;
+        (*addr_of_mut!(STATE)).set_frame(width, height);
     }
 }
 
@@ -247,9 +316,8 @@ pub extern "C" fn render_strip(elapsed_ms: f32, y_start: u32, y_end: u32) -> f32
     let start = (y_start as usize).min(end);
     let end = end.min(start + capacity);
     let len = state.width * (end - start) * CHANNELS;
-    let framebuffer = unsafe {
-        core::slice::from_raw_parts_mut(core::ptr::addr_of_mut!(FRAMEBUFFER) as *mut u8, len)
-    };
+    let framebuffer =
+        unsafe { core::slice::from_raw_parts_mut(addr_of_mut!(FRAMEBUFFER) as *mut u8, len) };
 
     render_rows(framebuffer, elapsed_ms, state, start, end, start)
 }
@@ -504,10 +572,7 @@ mod tests {
         // Poison the whole static, then render a small tier: anything the
         // renderer touches beyond its own frame shows up as a cleared sentinel.
         let buffer = unsafe {
-            core::slice::from_raw_parts_mut(
-                core::ptr::addr_of_mut!(FRAMEBUFFER) as *mut u8,
-                MAX_BUFFER_LEN,
-            )
+            core::slice::from_raw_parts_mut(addr_of_mut!(FRAMEBUFFER) as *mut u8, MAX_BUFFER_LEN)
         };
         buffer.fill(0xAB);
 
@@ -589,6 +654,37 @@ mod tests {
             .filter(|pixel| pixel[0] != pixel[1] || pixel[1] != pixel[2])
             .count();
         assert!(dynamic_pixels > state.width * state.height / 2);
+    }
+
+    #[test]
+    fn a_picture_matches_the_exported_engine_and_shares_its_limits() {
+        let _guard = engine_lock();
+        reset_state();
+        let picture = Picture {
+            width: 150,
+            height: 90,
+            mode: MODE_COUNT + 13,
+            seed: 42,
+            intensity: 9.0,
+            hue: -1.0,
+            pointer: [5.0, -0.25],
+            pointer_down: true,
+        };
+        let mut drawn = vec![0; 150 * 40 * CHANNELS];
+        let sum = picture.draw_rows(900.0, 20..60, &mut drawn);
+
+        set_frame(150, 90);
+        set_mode(MODE_COUNT + 13);
+        reseed(42);
+        set_intensity(9.0);
+        set_hue(-1.0);
+        set_pointer(5.0, -0.25, 1);
+        let exported_sum = render_strip(900.0, 20, 60);
+        let exported = unsafe { core::slice::from_raw_parts(framebuffer_ptr(), drawn.len()) };
+
+        assert!(drawn == exported);
+        assert_eq!(sum, exported_sum);
+        reset_state();
     }
 
     /// Frames chosen to be awkward: rows that end part-way through a group,

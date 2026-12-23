@@ -30,16 +30,22 @@ jobs:
           cache-dependency-path: web/package-lock.json
 
       - name: Check Rust formatting
-        run: cargo fmt --check
+        run: cargo fmt --all --check
 
       - name: Lint Rust
-        run: cargo clippy --locked --all-targets -- -D warnings
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
 
-      - name: Check native Rust library
-        run: cargo check --locked
+      # Native lints never see the code that is only compiled for the browser.
+      - name: Lint both WebAssembly builds
+        run: |
+          cargo clippy --locked --target wasm32-unknown-unknown -- -D warnings
+          RUSTFLAGS="-C target-feature=+simd128" cargo clippy --locked --target wasm32-unknown-unknown -- -D warnings
+
+      - name: Check native Rust crates
+        run: cargo check --locked --workspace
 
       - name: Run native Rust tests
-        run: cargo test --locked
+        run: cargo test --locked --workspace
 
       - name: Install web dependencies
         working-directory: web
