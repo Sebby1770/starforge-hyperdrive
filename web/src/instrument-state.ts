@@ -81,7 +81,7 @@ export type ModeName = (typeof MODES)[number];
  * `auto` carries no scale of its own: the runtime picks a tier from measured
  * frame time and re-evaluates as conditions change.
  */
-export const QUALITY_TIERS = ["auto", "draft", "standard", "high", "ultra"] as const;
+export const QUALITY_TIERS = ["auto", "draft", "standard", "high", "ultra", "max"] as const;
 
 export type QualityTier = (typeof QUALITY_TIERS)[number];
 
@@ -89,11 +89,12 @@ export const TIER_SCALES: Record<Exclude<QualityTier, "auto">, number> = {
   draft: 2,
   standard: 3,
   high: 4,
-  ultra: 6
+  ultra: 6,
+  max: 12
 };
 
 /** Scales the adaptive controller is allowed to choose between. */
-export const ADAPTIVE_SCALES = [2, 3, 4, 6] as const;
+export const ADAPTIVE_SCALES = [2, 3, 4, 6, 8, 12] as const;
 
 export const TILE_WIDTH = 160;
 export const TILE_HEIGHT = 98;
@@ -301,6 +302,13 @@ export function exportFormat(id: string): ExportFormat {
   return EXPORT_FORMATS.find((format) => format.id === id) ?? EXPORT_FORMATS[0];
 }
 
+/** Markup that puts a linked composition on any page. See `field-element.ts`. */
+export function embedMarkup(script: string, link: URLSearchParams): string {
+  const attributes = [...link].map(([name, value]) => ` ${name}="${value}"`).join("");
+  return `<script type="module" src="${script}"></script>
+<starforge-field${attributes} style="height: 60vh"></starforge-field>`;
+}
+
 /**
  * Curated starting points.
  *
@@ -342,6 +350,19 @@ export function resolutionForScale(scale: number) {
 
 /** Frame cost seen at each scale, in milliseconds, for the current scene. */
 export type ScaleCosts = Partial<Record<number, number>>;
+
+/**
+ * A tier's worth of pixels in the shape of a box, but never finer than the
+ * screen can show.
+ */
+export function resolutionForBox(width: number, height: number, scale: number, density: number) {
+  const tier = resolutionForScale(scale);
+  const ratio = Math.min(Math.sqrt((tier.width * tier.height) / (width * height)), density);
+  return {
+    width: Math.max(1, Math.round(width * ratio)),
+    height: Math.max(1, Math.round(height * ratio))
+  };
+}
 
 /**
  * Picks the next adaptive scale from the most recent engine frame cost.

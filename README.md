@@ -9,6 +9,8 @@ A generative-light instrument you play in the browser. A Rust engine compiled to
 - **Twenty scenes**, from a ray-traced black hole to the twelve classic light fields.
 - **Sound both ways:** a synth voiced by the picture, or a track or microphone that drives it.
 - **Take it with you:** PNGs up to 4K, phone wallpapers, video clips, and exact-frame links.
+- **Put it anywhere:** [embed a live scene](#embedding-a-scene) in any page with one tag, or [render links from the command line](#command-line).
+- **Works offline** after one visit, and installs as an app.
 - **No backend and no tracking.** Nothing you make or play leaves the browser.
 - The engine depends only on `libm`; the web bundle has no runtime dependencies.
 
@@ -52,6 +54,7 @@ The twelve classic modes (Aurora, Solar, Circuit, Tunnel, Nebula, Lattice, Prism
 - **Scene strip:** every scene, with a thumbnail.
 - **Tune:** intensity, speed, hue, glow, seed and render quality.
 - **Sound:** off, synth, a track of yours, or the microphone. Track and Mic push the picture with the bass. Microphone audio is analysed in the page and never recorded or sent.
+- **MIDI:** connect a controller and the first four knobs you turn take over intensity, speed, hue and glow. Notes pick scenes, counting from C2 (36), where most pads start. The pairing is remembered. Needs a browser with Web MIDI, which Safari lacks.
 - **Save image:** 1280 × 784, 1920 × 1080, 3840 × 2160, a 1440 × 3120 phone wallpaper, or a 2048 square. Each is rendered at that size, not enlarged.
 - **Record video:** up to a minute, with the synth or track if one is on. MP4 where the browser can write it, otherwise WebM.
 - **Vault:** up to 24 compositions kept in this browser.
@@ -81,7 +84,7 @@ The meter cluster reports what the engine and renderer are actually doing:
 | FPS | Smoothed frame rate of the animation loop |
 | Flux | `flux()` — mean per-pixel exposure of the frame just rendered, as a percentage of the engine's exposure clamp |
 | Frame | GPU upload + draw time for the last presented frame |
-| Backend | `WebGL2`, or `Canvas2D` where WebGL2 is unavailable, followed by `×N` while frames render on N worker threads |
+| Backend | `WebGL2`, or `Canvas2D` where WebGL2 is unavailable, then `SIMD` while the four-pixel engine is in use, and `×N` while frames render on N worker threads |
 | Render | Live engine resolution |
 
 Flux comes from the engine itself, so it responds to scene, seed and pointer as well as intensity. The Frame meter adds engine time, upload and draw, which is also the number the adaptive quality acts on.
@@ -102,18 +105,45 @@ at more samples instead of reframing it.
 | Standard | 480 × 294 | |
 | High | 640 × 392 | |
 | Ultra | 960 × 588 | Held frame while quality is automatic |
+| Max | 1920 × 1176 | The same, with SIMD and workers |
 
-`Auto` opens at the floor, or one tier up with a worker pool, and climbs only when the next tier up is *projected*
+`Auto` opens at the floor, one tier up with a worker pool, or two with a pool and SIMD. It can also use 1280 × 784, and climbs only when the next tier up is *projected*
 to fit inside the frame budget, so a machine is never shown a quality drop a
 second after load, and the controller settles rather than oscillating between
 two neighbouring tiers.
 
 Pausing removes the frame budget entirely, so a held frame is rendered at Ultra
-even when playback was running at Draft. That is the state worth screenshotting.
+or Max even when playback was running at Draft. That is the state worth screenshotting.
 
 Saved images can be any size up to 8192 on a side. The engine's buffer holds 1280 × 784, so a larger frame is rendered in strips and joined. A pixel depends only on its coordinate and per-frame constants, so the joins are exact; `verify-wasm.mjs` checks that for all twenty scenes. With the worker pool this happens off the main thread and the picture keeps moving.
 
 Portrait frames widen the view so the subject still fits.
+
+## Four pixels at a time
+
+The engine is written once over a small `Lane` trait (`src/lane.rs`) and built
+twice: once shading one pixel at a time, and once shading four neighbours with
+WebAssembly SIMD. The page downloads the build its browser can run.
+
+Every lane operation is the same correctly rounded IEEE operation at both widths,
+with no fused multiply-add, so the two builds draw **bit-identical** pictures.
+`scripts/compare-builds.mjs` checks that across all twenty scenes on every build.
+
+Mean time for a 480 × 294 frame on one thread of an Apple M4 Pro:
+
+| Build | Classic modes | Deep-space scenes |
+| --- | --- | --- |
+| 1.0.1 | 21.1 ms | 30.7 ms |
+| 1.1.0, SIMD | 2.6 ms | 5.5 ms |
+
+What `Auto` settles on there at 60 fps, with eight workers in Chromium:
+
+| Scene | 1.0.1 | 1.1.0 |
+| --- | --- | --- |
+| Singularity | 480 × 294 | 960 × 588 |
+| Hyperdrive | 640 × 392 | 1920 × 1176 |
+| Titan | 960 × 588 | 1920 × 1176 |
+| Aurora | 640 × 392 | 1920 × 1176 |
 
 ## Parallel rendering
 
@@ -164,12 +194,46 @@ Instrument state is validated and encoded as query parameters:
 - `speed` is rounded and clamped to `0`–`300`.
 - `glow` is rounded and clamped to `0`–`100`.
 - `t` holds the picture at that many milliseconds, and `x` and `y` place the pointer. They appear when you copy a link while paused, and the link reopens that exact frame.
-- `quality` must be `auto`, `draft`, `standard`, `high`, or `ultra`.
+- `quality` must be `auto`, `draft`, `standard`, `high`, `ultra`, or `max`.
 - Missing or invalid values fall back to documented defaults.
 - `speed`, `hue`, `glow` and `quality` are omitted when they sit at their defaults, so links
   minted before those controls existed still round-trip unchanged.
 
 The browser address is updated in place as controls change. No composition data leaves the browser.
+
+## Embedding a scene
+
+**Copy code to embed this scene**, in the Save section, gives you this for whatever is on screen:
+
+```html
+<script type="module" src="https://sebby1770.github.io/starforge-hyperdrive/starforge-field.js"></script>
+<starforge-field mode="titan" seed="12" hue="40" style="height: 60vh"></starforge-field>
+```
+
+The attributes are the share-link parameters above. `t` holds the frame at that moment, as in a link. The element also takes:
+
+| | |
+| --- | --- |
+| `paused` | Hold the picture. `play()` and `pause()` do the same from a script |
+| `interactive` | Steer with the pointer |
+| Children | Laid out on top of the picture |
+| `load`, `error` | Events, once the first frame shows or if none can |
+
+The script is one self-contained file, so you can also copy it to your own site. It carries both engines and is under 100 KB compressed. A field starts when it is about to scroll into view and stops when it leaves, all fields on a page share one engine and at most four workers, and systems that ask for reduced motion get a still until `play()` is called. The picture is hidden from screen readers; describe it in your page if it carries meaning.
+
+A page with a Content Security Policy needs the script's origin and `'wasm-unsafe-eval'` in `script-src`, `data:` in `connect-src` and `'unsafe-inline'` in `style-src`. Add `blob:` to `worker-src` to draw on several threads; without it, a field uses the page's own.
+
+## Command line
+
+`starforge` renders links without a browser, at up to 8192 pixels a side and any length:
+
+```bash
+cargo install --path cli
+starforge still titan --size 4k
+starforge video "mode=singularity&seed=7&hue=40" --seconds 20 -o loop.mp4
+```
+
+It takes a link copied from the page, only its query, or the name of a scene. The glow and colour grade are the page's own, done on the CPU: five test images matched the page's saved files to within 2 levels in 255. Video needs [ffmpeg](https://ffmpeg.org). `starforge help` lists every option.
 
 ## Build and verification
 
@@ -199,13 +263,24 @@ The browser-free keyboard contract check also verifies that global shortcuts yie
 Run the native Rust checks independently:
 
 ```bash
-cargo fmt --check
-cargo check --locked
-cargo test --locked   # engine: determinism, clamping, flux telemetry
+cargo fmt --all --check
+cargo clippy --locked --workspace --all-targets -- -D warnings
+cargo test --locked --workspace   # the engine and the command line
 cargo check --locked --release --target wasm32-unknown-unknown
 ```
 
 The native suite covers exported dimensions, state normalisation, deterministic rendering, opacity, visual differentiation, palette bounds, and tone mapping. GitHub Actions runs these checks, dependency auditing, and the complete web build on every pull request and push to `main`.
+
+Test the built site in real browsers, after `npm run build`:
+
+```bash
+cd e2e
+npm ci
+npx playwright install
+npm test
+```
+
+These cover share links, both engines saving identical files, image sizes, the phone layout, MIDI, embedding and offline use. CI runs them in Chromium, Firefox and WebKit.
 
 Audit the locked web dependency tree:
 
@@ -226,14 +301,25 @@ The static application is emitted to `web/dist`. It can be hosted on any static 
 ## Architecture
 
 ```text
-src/lib.rs                  no_std renderer, classic modes, C ABI
+src/lib.rs                  no_std renderer, C ABI and Rust API
 src/scenes.rs               the eight deep-space scenes
+src/classic.rs              the twelve classic modes
+src/lane.rs                 one or four pixels at a time, with one interface
+src/vector.rs               the four-lane operations for wasm, Arm and the rest
 src/fastmath.rs             fast sin/cos/exp, error-bounded against std
-scripts/build-wasm.sh       locked Rust-to-WASM build
+cli/                        the starforge command
+scripts/build-wasm.sh       locked Rust-to-WASM builds, with and without SIMD
+scripts/compare-builds.mjs  checks that the two draw the same pictures
+scripts/write-service-worker.mjs  lists the build's files for offline use
 scripts/verify-wasm.mjs     ABI, strip and classic-hash checks
 web/src/main.ts             the instrument: playback, input, saving, status
 web/src/instrument-state.ts scenes, presets, limits and the link format
 web/src/engine.ts           typed wrapper around the wasm exports
+web/src/load-engine.ts      picks and downloads the right build
+web/src/governor.ts         automatic quality
+web/src/field-element.ts    <starforge-field>, for other sites
+web/src/midi.ts             MIDI controllers
+web/service-worker.js       offline use
 web/src/render-pool.ts      splits frames across workers
 web/src/render-worker.ts    one worker with its own engine
 web/src/renderer.ts         WebGL2 passes and the Canvas2D fallback
@@ -241,6 +327,7 @@ web/src/sound.ts            synth, track and microphone
 web/src/recorder.ts         video capture
 web/src/vault.ts            compositions kept on this device
 web/src/effects.ts          hiding and idle fading of the interface
+e2e/                        browser tests of the built site
 ```
 
 The WebAssembly boundary remains intentionally small: memory, dimensions,

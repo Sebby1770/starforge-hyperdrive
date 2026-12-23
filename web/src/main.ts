@@ -1,8 +1,8 @@
 import "./styles.css";
 import { initIdleFade, initUiChrome } from "./effects";
-import { engineFrom, renderWhole, type Engine, type EngineParams, type RenderedFrame } from "./engine";
+import { renderWhole, type Engine, type EngineParams, type RenderedFrame } from "./engine";
+import { Governor } from "./governor";
 import {
-  ADAPTIVE_SCALES,
   EXPORT_FORMATS,
   MAX_GLOW,
   MAX_HUE,
@@ -22,10 +22,10 @@ import {
   TILE_WIDTH,
   TIER_SCALES,
   boundedInteger,
+  embedMarkup,
   exportFormat,
   instrumentSearchParams,
   neighbourMode,
-  nextAdaptiveScale,
   normaliseState,
   heldPointer,
   heldSearchParams,
@@ -34,15 +34,18 @@ import {
   parseInstrumentState,
   resolutionForScale,
   type InstrumentState,
-  type QualityTier,
-  type ScaleCosts
+  type QualityTier
 } from "./instrument-state";
 import { isInteractiveShortcutTarget } from "./keyboard";
+import { loadEngine } from "./load-engine";
+import { createMidi } from "./midi";
 import { startRecording, type Recording } from "./recorder";
 import { RenderPool, poolSizeFor, type PoolWorker } from "./render-pool";
 import { createRenderer, type Look, type RenderMetrics } from "./renderer";
 import { createSoundscape, type Pulse, type SoundSource } from "./sound";
 import { createVault, localStore } from "./vault";
+import baselineUrl from "./wasm/starforge_hyperdrive.wasm?url";
+import simdUrl from "./wasm/starforge_hyperdrive_simd.wasm?url";
 
 /**
  * Shortest gap between animation frames.
@@ -57,13 +60,12 @@ const MIN_FRAME_MS = 1000 / 60 - 3;
 const MAIN_BUDGET_MS = 11;
 const POOL_BUDGET_MS = (1000 / 60) * 0.8;
 
-/** Frames measured before automatic quality may move. */
-const ADAPTIVE_SAMPLES = 30;
-/** The same, when frames are so late that waiting would be felt. */
-const ADAPTIVE_SAMPLES_LATE = 6;
-
-/** Tier for a held frame: there is no frame rate left to protect. */
+/**
+ * Tiers for a held frame, which has no frame rate to protect: only the wait
+ * after each change. The finer one needs SIMD spread over the pool.
+ */
 const STILL_SCALE = 6;
+const STILL_SCALE_FAST = 12;
 
 const FADE_MS = 700;
 const TOUR_MS = 16_000;
@@ -120,11 +122,8 @@ let pointer = {
 let pulse: Pulse = { bass: 0, level: 0 };
 const undoStack: InstrumentState[] = [];
 
-/** Tier playback has settled on, kept while a held frame borrows a finer one. */
-let playbackScale: number = ADAPTIVE_SCALES[0];
-let engineMs = 0;
-let engineSamples = 0;
-let scaleCosts: ScaleCosts = {};
+/** Its tier is kept while a held frame borrows a finer one. */
+let governor = new Governor();
 let metrics: RenderMetrics = { uploadMs: 0, drawMs: 0 };
 let lastFlux = 0;
 let framesShown = 0;
@@ -149,7 +148,7 @@ let engine: Engine;
 let engineModule: WebAssembly.Module;
 
 try {
-  ({ engine, module: engineModule } = await loadEngine());
+  ({ engine, module: engineModule } = await loadEngine({ simd: simdUrl, baseline: baselineUrl }));
 } catch (error) {
   fail(`The engine could not start: ${describe(error)}`);
   throw error;
@@ -159,6 +158,7 @@ buildScenes();
 buildPresets();
 buildFormats();
 listen();
+offerMidi();
 initUiChrome();
 initIdleFade(app, () => isPlaying && (document.fullscreenElement === app || tourTimer !== 0));
 togglePanel(window.innerWidth > 1180 && window.innerHeight > 700);
@@ -180,7 +180,7 @@ if (isPlaying) {
   say("Paused, because your system asks for reduced motion. Press Play to animate.");
 }
 
-void startPool();
+void startPool().then(saveForOffline);
 drawThumbnails();
 
 // --- Setup -------------------------------------------------------------------
@@ -204,25 +204,6 @@ function orFail<T>(attempt: () => T, message: string): T {
   }
 }
 
-async function loadEngine() {
-  const response = await fetch(`${import.meta.env.BASE_URL}starforge_hyperdrive.wasm`);
-
-  if (!response.ok) {
-    throw new Error(`the download failed (${response.status}).`);
-  }
-
-  // Compile once and keep the module: every pool worker instantiates it without
-  // fetching or validating the bytes again.
-  const module = await WebAssembly.compile(await response.arrayBuffer());
-  const loaded = engineFrom((await WebAssembly.instantiate(module, {})).exports);
-
-  if (loaded.mode_count() !== MODES.length) {
-    throw new Error(`it has ${loaded.mode_count()} scenes and the page expects ${MODES.length}.`);
-  }
-
-  return { engine: loaded, module };
-}
-
 /** Failure here is never fatal: frames simply keep rendering on this thread. */
 async function startPool() {
   const size = poolSizeFor(navigator.hardwareConcurrency);
@@ -240,21 +221,28 @@ async function startPool() {
       }) as unknown as PoolWorker
   );
   meters.backend.textContent = backendLabel();
-  scaleCosts = {};
-  resetMeasurements();
+  governor.reset();
 
-  // With workers sharing the load the floor is needlessly coarse to open on.
-  // A machine that cannot keep up steps back down within a few frames.
-  if (pool && playbackScale === ADAPTIVE_SCALES[0]) {
-    playbackScale = ADAPTIVE_SCALES[1];
+  // With workers sharing the load the lowest tier is needlessly coarse to open
+  // on. A machine that cannot keep up steps back down within a few frames.
+  if (pool) {
+    governor.scale = Math.max(governor.scale, engine.lane_width() > 1 ? 4 : 3);
   }
 
   paint();
 }
 
+/** Nothing depends on the offline copy, so a browser may refuse to keep it. */
+function saveForOffline() {
+  if (import.meta.env.PROD && "serviceWorker" in navigator) {
+    navigator.serviceWorker.register("./sw.js").catch(() => undefined);
+  }
+}
+
 function backendLabel() {
   const name = renderer.backend === "webgl" ? "WebGL2" : "Canvas2D";
-  return pool ? `${name} ×${pool.size}` : name;
+  const simd = engine.lane_width() > 1 ? " · SIMD" : "";
+  return `${name}${simd}${pool ? ` ×${pool.size}` : ""}`;
 }
 
 function buildScenes() {
@@ -371,7 +359,11 @@ function currentScale(): number {
     return TIER_SCALES[state.quality];
   }
 
-  return isPlaying ? playbackScale : STILL_SCALE;
+  if (isPlaying) {
+    return governor.scale;
+  }
+
+  return pool && engine.lane_width() > 1 ? STILL_SCALE_FAST : STILL_SCALE;
 }
 
 function paint() {
@@ -381,7 +373,7 @@ function paint() {
   if (!pool) {
     const started = performance.now();
     const frame = renderWhole(engine, params);
-    measure(performance.now() - started);
+    governor.measure(performance.now() - started);
     show(frame, look);
     return;
   }
@@ -401,7 +393,7 @@ function paint() {
   pool
     .render(params)
     .then((frame) => {
-      measure(performance.now() - started);
+      governor.measure(performance.now() - started);
       show(frame, look);
     })
     .catch(() => {
@@ -446,37 +438,8 @@ function abandonPool() {
     pool.dispose();
     pool = null;
     meters.backend.textContent = backendLabel();
-    scaleCosts = {};
-    resetMeasurements();
+    governor.reset();
     say("Parallel rendering stopped, so frames now render on one thread.", true);
-  }
-}
-
-function measure(ms: number) {
-  engineMs = engineMs === 0 ? ms : engineMs * 0.85 + ms * 0.15;
-  engineSamples += 1;
-}
-
-function resetMeasurements() {
-  engineMs = 0;
-  engineSamples = 0;
-}
-
-function adaptQuality() {
-  const budget = pool ? POOL_BUDGET_MS : MAIN_BUDGET_MS;
-  const needed = engineMs > budget * 1.6 ? ADAPTIVE_SAMPLES_LATE : ADAPTIVE_SAMPLES;
-
-  if (state.quality !== "auto" || engineSamples < needed) {
-    return;
-  }
-
-  const next = nextAdaptiveScale(playbackScale, engineMs, budget, scaleCosts);
-  engineSamples = 0;
-
-  if (next !== playbackScale) {
-    scaleCosts[playbackScale] = engineMs;
-    playbackScale = next;
-    resetMeasurements();
   }
 }
 
@@ -501,7 +464,10 @@ function tick(now: number) {
     clock += Math.min(delta, 100) * (state.speed / 100) * (1 + pulse.bass * 1.4);
     lastFrameAt = now;
     paint();
-    adaptQuality();
+
+    if (state.quality === "auto") {
+      governor.adapt(pool ? POOL_BUDGET_MS : MAIN_BUDGET_MS);
+    }
   }
 
   if (now - lastMeterAt > 500) {
@@ -517,7 +483,7 @@ function tick(now: number) {
 function updateMeters() {
   sound.follow(lastFlux, state.seed);
   meters.flux.textContent = `${Math.round((lastFlux / 1.6) * 100)}%`;
-  meters.frame.textContent = `${(engineMs + metrics.uploadMs + metrics.drawMs).toFixed(1)} ms`;
+  meters.frame.textContent = `${(governor.frameMs + metrics.uploadMs + metrics.drawMs).toFixed(1)} ms`;
 }
 
 /** Cover the window, and give the GPU pass real display pixels to draw into. */
@@ -553,12 +519,13 @@ function readLinkedState(): InstrumentState {
 /** Link to this composition, and to this exact moment when it is held. */
 function link(): string {
   const url = new URL(window.location.href);
-  const params = isPlaying
-    ? instrumentSearchParams(state)
-    : heldSearchParams(state, clock, pointer);
-  url.search = params.toString();
+  url.search = linkParams().toString();
   url.hash = "";
   return url.toString();
+}
+
+function linkParams(): URLSearchParams {
+  return isPlaying ? instrumentSearchParams(state) : heldSearchParams(state, clock, pointer);
 }
 
 function writeLink() {
@@ -577,8 +544,7 @@ function update(next: InstrumentState, message?: string) {
 
   if (state.mode !== previous.mode || state.quality !== previous.quality) {
     // Scenes differ widely in cost, so old measurements say nothing.
-    scaleCosts = {};
-    resetMeasurements();
+    governor.reset();
   }
 
   syncControls();
@@ -695,7 +661,7 @@ function setPlaying(next: boolean, message?: string) {
 
   isPlaying = next;
   pulse = { bass: 0, level: 0 };
-  resetMeasurements();
+  governor.restart();
 
   if (isPlaying) {
     startAnimation();
@@ -791,6 +757,65 @@ async function selectSound(source: SoundSource, track?: File) {
   });
 }
 
+// --- MIDI --------------------------------------------------------------------
+
+function offerMidi() {
+  if (!("requestMIDIAccess" in navigator)) {
+    return;
+  }
+
+  const button = element<HTMLButtonElement>("#midi-connect");
+  const note = element("#midi-note");
+  let connected = false;
+
+  const midi = createMidi(
+    {
+      onKnobs(values) {
+        const next = { ...state };
+
+        for (const { key, min, max } of sliders) {
+          const value = values[key];
+
+          if (value !== undefined) {
+            next[key] = Math.round(min + (max - min) * value);
+          }
+        }
+
+        update(next);
+      },
+      onPaired: (target) => say(`That knob now sets ${target}.`),
+      onNote(offset) {
+        const count = SCENE_ORDER.length;
+        selectMode(SCENE_ORDER[((offset % count) + count) % count]);
+      },
+      onInputs(names) {
+        note.textContent =
+          names.length > 0
+            ? `${names.join(", ")}. The first four knobs you turn set the four sliders above.`
+            : "No controller found yet. Plug one in and it will be picked up.";
+      }
+    },
+    localStore()
+  );
+
+  button.addEventListener("click", async () => {
+    if (connected) {
+      midi.forget();
+      say("Knobs reset. The next four you turn set the sliders.");
+      return;
+    }
+
+    try {
+      await midi.connect();
+      connected = true;
+      button.textContent = "Reset knobs";
+    } catch {
+      say("MIDI access was not allowed.", true);
+    }
+  });
+  element("#midi").hidden = false;
+}
+
 // --- Saving ------------------------------------------------------------------
 
 async function copyLink() {
@@ -802,6 +827,17 @@ async function copyLink() {
   } catch {
     writeLink();
     say("The link could not be copied. It is in the address bar.", true);
+  }
+}
+
+async function copyEmbed() {
+  const script = new URL("starforge-field.js", document.baseURI).href;
+
+  try {
+    await navigator.clipboard.writeText(embedMarkup(script, linkParams()));
+    say("Embed code copied. Paste it into any web page.");
+  } catch {
+    say("The embed code could not be copied.", true);
   }
 }
 
@@ -996,7 +1032,7 @@ function listen() {
 
   seedInput.addEventListener("change", applySeed);
   qualitySelect.addEventListener("change", () => {
-    playbackScale = ADAPTIVE_SCALES[0];
+    governor = new Governor();
     update({ ...state, quality: qualitySelect.value as QualityTier });
   });
 
@@ -1012,6 +1048,7 @@ function listen() {
     "#export-png": () => void exportImage(),
     "#record": () => void toggleRecording(),
     "#copy-link": () => void copyLink(),
+    "#copy-embed": () => void copyEmbed(),
     "#keep": keep
   };
 

@@ -3,8 +3,10 @@ import { readFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
 
+// Checks one build of the engine, named on the command line.
 const rootDir = dirname(dirname(fileURLToPath(import.meta.url)));
-const wasmPath = join(rootDir, "web", "public", "starforge_hyperdrive.wasm");
+const wasmName = process.argv[2] ?? "starforge_hyperdrive.wasm";
+const wasmPath = join(rootDir, "web", "src", "wasm", wasmName);
 const bytes = await readFile(wasmPath);
 const { instance } = await WebAssembly.instantiate(bytes, {});
 const engine = instance.exports;
@@ -20,6 +22,7 @@ const requiredFunctions = [
   "render",
   "render_band",
   "render_strip",
+  "lane_width",
   "set_frame",
   "max_strip_rows",
   "flux",
