@@ -3,10 +3,15 @@
 #[cfg(target_arch = "wasm32")]
 use core::panic::PanicInfo;
 
+mod classic;
 mod fastmath;
+mod lane;
 mod scenes;
 
-use fastmath::{abs, cos, exp_neg, sin};
+use core::ops::Range;
+
+use fastmath::clamp;
+use lane::{Bits, Lane, Widest};
 
 /// Render resolutions are whole multiples of this tile so that every quality
 /// tier keeps the instrument's 160:98 aspect ratio exactly. Sharing one aspect
@@ -259,29 +264,70 @@ pub extern "C" fn flux() -> f32 {
     unsafe { FLUX }
 }
 
-/// Per-frame constants lifted out of the pixel loop.
-///
-/// Each of these used to be recomputed for every pixel even though none of them
-/// depend on the pixel coordinate; hoisting them removes millions of redundant
-/// transcendental calls per frame at the higher quality tiers.
-struct FrameConstants {
-    time: f32,
-    warp_x_gain: f32,
-    warp_y_gain: f32,
-    spin_rate: f32,
-    lane_gain: f32,
-    ring_gain: f32,
-    palette_offset: f32,
-    seed_x: f32,
-    seed_y: f32,
-    spark_seed_x: f32,
-    spark_seed_y: f32,
+/// Pixels this build shades at once: 4 with SIMD, 1 without. The picture is the
+/// same either way.
+#[unsafe(no_mangle)]
+pub extern "C" fn lane_width() -> u32 {
+    Widest::WIDTH as u32
 }
 
-#[cfg(test)]
-fn render_frame(framebuffer: &mut [u8], elapsed_ms: f32, state: RenderState) -> f32 {
-    let total = render_rows(framebuffer, elapsed_ms, state, 0, state.height, 0);
-    total / (state.width * state.height) as f32
+/// What a picture says about one group of neighbouring pixels.
+struct Shaded<L> {
+    /// Channels in `0..=1`.
+    red: L,
+    green: L,
+    blue: L,
+    /// Unquantised brightness, for the flux meter.
+    exposure: L,
+}
+
+/// Some rows of a frame, and the memory to paint them into.
+struct View<'a> {
+    framebuffer: &'a mut [u8],
+    /// Size of the whole frame, not just of these rows.
+    width: usize,
+    height: usize,
+    rows: Range<usize>,
+    /// Frame row stored at the start of `framebuffer`.
+    origin: usize,
+}
+
+impl View<'_> {
+    /// Shade every pixel and return the summed exposure.
+    ///
+    /// `shade` maps field coordinates to colour: x for a group of neighbours,
+    /// and the y they share.
+    fn paint<L: Lane>(self, mut shade: impl FnMut(L, f32) -> Shaded<L>) -> f32 {
+        let aspect = self.width as f32 / self.height as f32;
+        let zoom = field_zoom(aspect);
+        let inv_width = 1.0 / self.width as f32;
+        let inv_height = 1.0 / self.height as f32;
+        let row_len = self.width * CHANNELS;
+        let mut flux_total = 0.0_f32;
+
+        for y in self.rows {
+            let ny = (y as f32 * inv_height - 0.5) * 2.0 * zoom;
+            let start = (y - self.origin) * row_len;
+            let row = &mut self.framebuffer[start..start + row_len];
+
+            // The last group may overhang the row; only its pixels inside the
+            // row are written or counted.
+            for (group, pixels) in row.chunks_mut(L::WIDTH * CHANNELS).enumerate() {
+                let x = L::from_fn(|lane| lane as f32) + (group * L::WIDTH) as f32;
+                let nx = (x * inv_width - 0.5) * 2.0 * aspect * zoom;
+                let Shaded {
+                    red,
+                    green,
+                    blue,
+                    exposure,
+                } = shade(nx, ny);
+                flux_total = exposure.accumulate(flux_total, pixels.len() / CHANNELS);
+                L::store_rgb(red, green, blue, pixels);
+            }
+        }
+
+        flux_total
+    }
 }
 
 /// Render rows `y_start..y_end`, with frame row `origin` at the start of
@@ -294,366 +340,31 @@ fn render_rows(
     y_end: usize,
     origin: usize,
 ) -> f32 {
-    if state.mode >= scenes::FIRST_SCENE {
-        return scenes::render_rows(framebuffer, elapsed_ms, state, y_start, y_end, origin);
-    }
+    render_rows_at::<Widest>(framebuffer, elapsed_ms, state, y_start..y_end, origin)
+}
 
-    let RenderState {
-        pointer_x,
-        pointer_y,
-        pointer_down,
-        mode,
-        intensity,
-        hue,
-        seed,
-        width,
-        height,
-    } = state;
-
-    let time = elapsed_ms * 0.001;
-    let (seed_x, seed_y) = seed_components(seed);
-
-    let constants = FrameConstants {
-        time,
-        warp_x_gain: 1.15 + 0.15 * sin(time + seed_x),
-        warp_y_gain: 1.05 + 0.12 * cos(time * 0.7 + seed_y),
-        spin_rate: time * (0.22 + intensity * 0.2),
-        lane_gain: 4.6 + intensity * 1.4,
-        ring_gain: 5.0 + intensity * 2.7,
-        palette_offset: seed_x * 0.013 + seed_y * 0.009 + hue,
-        seed_x,
-        seed_y,
-        spark_seed_x: seed_x * 2.1,
-        spark_seed_y: seed_y * 1.7,
+/// `render_rows` at a chosen lane width, so tests can hold the widths against
+/// each other.
+fn render_rows_at<L: Lane>(
+    framebuffer: &mut [u8],
+    elapsed_ms: f32,
+    state: RenderState,
+    rows: Range<usize>,
+    origin: usize,
+) -> f32 {
+    let view = View {
+        framebuffer,
+        width: state.width,
+        height: state.height,
+        rows,
+        origin,
     };
 
-    let aspect = width as f32 / height as f32;
-    let zoom = field_zoom(aspect);
-    let inv_width = 1.0 / width as f32;
-    let inv_height = 1.0 / height as f32;
-    let mut flux_total = 0.0_f32;
-
-    for y in y_start..y_end {
-        let ny = ((y as f32 * inv_height) - 0.5) * 2.0 * zoom;
-        let row = (y - origin) * width * CHANNELS;
-
-        for x in 0..width {
-            let nx = ((x as f32 * inv_width) - 0.5) * 2.0 * aspect * zoom;
-            let dx = nx - pointer_x;
-            let dy = ny - pointer_y;
-            let pointer_dist = libm::sqrtf(dx * dx + dy * dy);
-            let pull = (0.08 + pointer_down * 0.42) / (pointer_dist + 0.16);
-
-            let spin = constants.spin_rate + pointer_dist * (0.58 + pointer_down * 1.6);
-            let cs = cos(spin + pull);
-            let sn = sin(spin + pull);
-
-            let sx = nx * cs - ny * sn;
-            let sy = nx * sn + ny * cs;
-            let radius = libm::sqrtf(sx * sx + sy * sy);
-
-            let warp_x = sx * constants.warp_x_gain + pointer_x * pull * 0.18;
-            let warp_y = sy * constants.warp_y_gain + pointer_y * pull * 0.18;
-            let noise = fbm(
-                warp_x * 1.4 + time * 0.09,
-                warp_y * 1.4 - time * 0.05,
-                constants.seed_x,
-                constants.seed_y,
-            );
-
-            let lane_wave = sin(
-                sx * constants.lane_gain + sy * 2.8 + radius * 3.4 - time * 1.7 + constants.seed_y,
-            );
-            let lane = smoothstep(0.78, 1.0, abs(lane_wave));
-
-            let rings = 1.0
-                - smoothstep(
-                    0.0,
-                    0.12,
-                    abs(fract(radius * constants.ring_gain - time * 0.34) - 0.5),
-                );
-
-            let spark_hash = hash21(
-                libm::floorf(warp_x * 44.0 + constants.spark_seed_x),
-                libm::floorf(warp_y * 44.0 - constants.spark_seed_y),
-            );
-            let spark = smoothstep(0.974, 1.0, spark_hash)
-                * smoothstep(0.25, 0.0, radius)
-                * (0.65 + 0.35 * sin(time * 7.0 + spark_hash * 31.0));
-
-            let core = smoothstep(1.08, 0.04, radius + noise * 0.16);
-            let cursor_bloom = smoothstep(0.42, 0.0, pointer_dist) * (0.22 + pointer_down * 0.7);
-            let energy = clamp(
-                mode_energy(
-                    mode,
-                    &FieldSample {
-                        noise,
-                        lane,
-                        rings,
-                        core,
-                        spark,
-                        cursor_bloom,
-                        radius,
-                        sx,
-                        sy,
-                        ny,
-                        pointer_dist,
-                    },
-                    &constants,
-                ),
-                0.0,
-                1.65,
-            );
-
-            let color_phase = color_phase(mode, &constants, noise, radius, rings, sx, sy);
-
-            let (mut r, mut g, mut b) = palette(mode, color_phase + constants.palette_offset);
-            let vignette = smoothstep(1.62, 0.1, radius);
-            let exposure = clamp(energy * intensity * (0.68 + vignette * 0.74), 0.0, 1.6);
-
-            r = tonemap(r * exposure + spark * 0.8 + cursor_bloom * 0.28);
-            g = tonemap(g * exposure + spark * 0.85 + cursor_bloom * 0.36);
-            b = tonemap(b * exposure + spark * 1.0 + cursor_bloom * 0.46);
-
-            flux_total += exposure;
-
-            let idx = row + x * CHANNELS;
-            framebuffer[idx] = to_byte(r);
-            framebuffer[idx + 1] = to_byte(g);
-            framebuffer[idx + 2] = to_byte(b);
-            framebuffer[idx + 3] = 255;
-        }
+    if state.mode >= scenes::FIRST_SCENE {
+        scenes::render::<L>(view, elapsed_ms, &state)
+    } else {
+        view.paint(classic::field::<L>(state, elapsed_ms))
     }
-
-    flux_total
-}
-
-/// Per-pixel field terms shared by every mode mix.
-///
-/// Packed so `mode_energy` stays under Clippy's argument limit without
-/// collapsing the per-mode equations into one giant function.
-#[derive(Clone, Copy)]
-struct FieldSample {
-    noise: f32,
-    lane: f32,
-    rings: f32,
-    core: f32,
-    spark: f32,
-    cursor_bloom: f32,
-    radius: f32,
-    sx: f32,
-    sy: f32,
-    ny: f32,
-    pointer_dist: f32,
-}
-
-/// Mode-specific field mix. Shared geometry (noise, lanes, rings) is weighted
-/// so each mode is a different instrument rather than a palette swap.
-#[inline(always)]
-fn mode_energy(mode: u32, sample: &FieldSample, constants: &FrameConstants) -> f32 {
-    let time = constants.time;
-    let pulse = 0.55 + 0.45 * sin(time * 6.2 + sample.radius * 4.0);
-    let FieldSample {
-        noise,
-        lane,
-        rings,
-        core,
-        spark,
-        cursor_bloom,
-        radius,
-        sx,
-        sy,
-        ny,
-        pointer_dist,
-    } = *sample;
-
-    match mode {
-        // Aurora: original balanced mix.
-        0 => noise * 0.74 + lane * 0.28 + rings * 0.18 + core * 0.58 + spark * 1.25 + cursor_bloom,
-        // Solar: corona — core and rings, almost no lanes.
-        1 => core * 1.15 + rings * 0.55 + spark * 0.85 + noise * 0.22 + cursor_bloom * 1.2,
-        // Circuit: manhattan lanes, hard edges.
-        2 => lane * 1.15 + noise * 0.35 + spark * 1.6 + core * 0.18 + cursor_bloom,
-        // Tunnel: concentric rings dominate.
-        3 => rings * 1.25 + core * 0.7 + noise * 0.2 + spark * 0.4 + cursor_bloom,
-        // Nebula: soft fBm cloud, almost no structure.
-        4 => noise * 1.22 + core * 0.28 + spark * 0.55 + cursor_bloom * 0.7,
-        // Lattice: axis-aligned weave.
-        5 => {
-            let grid = (1.0 - smoothstep(0.0, 0.08, abs(fract(abs(sx) * 7.0) - 0.5)))
-                * (1.0 - smoothstep(0.0, 0.08, abs(fract(abs(sy) * 7.0) - 0.5)));
-            grid * 0.95 + noise * 0.4 + spark * 0.9 + cursor_bloom
-        }
-        // Prism: spectral split along radius.
-        6 => radius * 0.55 + rings * 0.7 + noise * 0.35 + spark * 1.1 + cursor_bloom,
-        // Vortex: angular arms.
-        7 => {
-            let arms = 1.0 - smoothstep(0.0, 0.18, abs(sin(libm::atan2f(sy, sx) * 3.0 + time)));
-            arms * 0.9 + core * 0.45 + noise * 0.3 + spark * 0.7 + cursor_bloom
-        }
-        // Tide: horizontal swell.
-        8 => {
-            let swell = 0.5 + 0.5 * sin(ny * 9.0 + time * 1.4 + noise * 2.0);
-            swell * 0.85 + noise * 0.4 + spark * 0.5 + cursor_bloom
-        }
-        // Pulsar: breathing core.
-        9 => {
-            core * pulse * 1.35
-                + rings * (1.0 - pulse) * 0.8
-                + spark * pulse
-                + noise * 0.15
-                + cursor_bloom
-        }
-        // Forge: ember sparks and heat.
-        10 => spark * 2.1 + core * 0.7 + noise * 0.45 + lane * 0.12 + cursor_bloom * 0.8,
-        // Eclipse: dark disk, bright rim.
-        _ => {
-            let rim = smoothstep(0.55, 0.72, radius) * smoothstep(1.05, 0.78, radius);
-            rim * 1.4
-                + (1.0 - core) * rings * 0.35
-                + spark * 0.25
-                + cursor_bloom * 1.4
-                + smoothstep(0.2, 0.0, pointer_dist) * 0.3
-        }
-    }
-}
-
-#[inline(always)]
-fn color_phase(
-    mode: u32,
-    constants: &FrameConstants,
-    noise: f32,
-    radius: f32,
-    rings: f32,
-    sx: f32,
-    sy: f32,
-) -> f32 {
-    let time = constants.time;
-
-    match mode {
-        0 => noise * 0.72 + radius * 0.52 + time * 0.045,
-        1 => radius * 0.76 - noise * 0.28 + time * 0.055,
-        2 => (sx - sy) * 0.34 + noise * 0.64 + time * 0.037,
-        3 => (sx + sy) * 0.34 + rings * 0.4 + time * 0.064,
-        4 => noise * 1.18 - radius * 0.22 + time * 0.029,
-        5 => abs(sx) * 0.62 + abs(sy) * 0.62 + noise * 0.3 + time * 0.041,
-        6 => radius * 1.24 - rings * 0.36 + noise * 0.18 - time * 0.048,
-        7 => (sx * sy) * 0.9 + noise * 0.44 + time * 0.072,
-        8 => sy * 0.85 + noise * 0.4 + time * 0.05,
-        9 => radius * 0.4 + time * 0.11 + noise * 0.2,
-        10 => noise * 0.55 + spark_phase(sx, sy) + time * 0.06,
-        _ => radius * 0.9 - noise * 0.5 + time * 0.033,
-    }
-}
-
-#[inline(always)]
-fn spark_phase(sx: f32, sy: f32) -> f32 {
-    fract(abs(sx) * 3.1 + abs(sy) * 2.7)
-}
-
-fn palette(mode: u32, t: f32) -> (f32, f32, f32) {
-    let wave = |offset: f32| 0.5 + 0.5 * cos(core::f32::consts::TAU * (t + offset));
-
-    match mode {
-        0 => (
-            0.08 + 0.92 * wave(0.96),
-            0.18 + 0.72 * wave(0.55),
-            0.34 + 0.66 * wave(0.22),
-        ),
-        1 => (
-            0.62 + 0.38 * wave(0.02),
-            0.22 + 0.78 * wave(0.18),
-            0.08 + 0.44 * wave(0.48),
-        ),
-        2 => (
-            0.12 + 0.64 * wave(0.34),
-            0.44 + 0.56 * wave(0.04),
-            0.24 + 0.76 * wave(0.68),
-        ),
-        3 => (
-            0.42 + 0.58 * wave(0.11),
-            0.2 + 0.62 * wave(0.77),
-            0.36 + 0.64 * wave(0.44),
-        ),
-        // Nebula: magenta and teal with a deep violet floor.
-        4 => (
-            0.28 + 0.62 * wave(0.86),
-            0.1 + 0.5 * wave(0.31),
-            0.44 + 0.56 * wave(0.63),
-        ),
-        // Lattice: cold green-on-steel, low red content.
-        5 => (
-            0.06 + 0.4 * wave(0.5),
-            0.38 + 0.62 * wave(0.12),
-            0.3 + 0.52 * wave(0.86),
-        ),
-        // Prism: broad full-spectrum sweep, evenly spaced phases.
-        6 => (
-            0.24 + 0.76 * wave(0.0),
-            0.24 + 0.76 * wave(0.333),
-            0.24 + 0.76 * wave(0.667),
-        ),
-        // Vortex: ember tones biased warm.
-        7 => (
-            0.5 + 0.5 * wave(0.07),
-            0.16 + 0.56 * wave(0.42),
-            0.05 + 0.35 * wave(0.71),
-        ),
-        // Tide: deep teal and foam.
-        8 => (
-            0.05 + 0.45 * wave(0.6),
-            0.28 + 0.62 * wave(0.18),
-            0.42 + 0.58 * wave(0.04),
-        ),
-        // Pulsar: ice-white with electric blue.
-        9 => (
-            0.55 + 0.45 * wave(0.0),
-            0.6 + 0.4 * wave(0.12),
-            0.85 + 0.15 * wave(0.55),
-        ),
-        // Forge: molten iron.
-        10 => (
-            0.72 + 0.28 * wave(0.05),
-            0.18 + 0.42 * wave(0.22),
-            0.04 + 0.18 * wave(0.7),
-        ),
-        // Eclipse: gold rim on a near-black floor.
-        _ => (
-            0.08 + 0.72 * wave(0.08),
-            0.05 + 0.42 * wave(0.2),
-            0.04 + 0.22 * wave(0.48),
-        ),
-    }
-}
-
-/// Rotation cosines and sines for each fBm octave.
-///
-/// `rot` only ever took the values `0.52 + octave * 0.17`, so these are compile
-/// -time constants; they were previously recomputed with two trig calls per
-/// octave per pixel.
-const FBM_ROTATIONS: [(f32, f32); 3] = [
-    (0.867_819_2, 0.496_880_14),
-    (0.771_246, 0.636_537_2),
-    (0.652_437_5, 0.757_842_6),
-];
-
-#[inline(always)]
-fn fbm(mut x: f32, mut y: f32, seed_x: f32, seed_y: f32) -> f32 {
-    let mut sum = 0.0;
-    let mut amp = 0.55;
-    let mut norm = 0.0;
-
-    for (cs, sn) in FBM_ROTATIONS {
-        sum += noise2(x + seed_x * 0.11, y - seed_y * 0.07) * amp;
-        norm += amp;
-        let nx = x * cs - y * sn;
-        let ny = x * sn + y * cs;
-        x = nx * 1.92 + 3.17;
-        y = ny * 1.92 - 1.41;
-        amp *= 0.48;
-    }
-
-    sum / norm
 }
 
 fn seed_components(seed: u32) -> (f32, f32) {
@@ -671,81 +382,23 @@ fn seed_components(seed: u32) -> (f32, f32) {
     )
 }
 
-fn mix_seed(mut value: u32) -> u32 {
-    value ^= value >> 16;
-    value = value.wrapping_mul(0x7feb_352d);
-    value ^= value >> 15;
-    value = value.wrapping_mul(0x846c_a68b);
-    value ^ (value >> 16)
-}
-
 #[inline(always)]
-fn noise2(x: f32, y: f32) -> f32 {
-    let ix = libm::floorf(x);
-    let iy = libm::floorf(y);
-    let fx = x - ix;
-    let fy = y - iy;
-
-    let ux = fx * fx * (3.0 - 2.0 * fx);
-    let uy = fy * fy * (3.0 - 2.0 * fy);
-
-    let a = hash21(ix, iy);
-    let b = hash21(ix + 1.0, iy);
-    let c = hash21(ix, iy + 1.0);
-    let d = hash21(ix + 1.0, iy + 1.0);
-
-    mix(mix(a, b, ux), mix(c, d, ux), uy)
-}
-
-#[inline(always)]
-fn hash21(x: f32, y: f32) -> f32 {
-    let p = fract(x * 0.1031 + y * 0.113_69);
-    let q = p * (p + 33.33);
-    fract((q + q) * (p + 19.19))
-}
-
-#[inline(always)]
-fn fract(value: f32) -> f32 {
-    value - libm::floorf(value)
-}
-
-#[inline(always)]
-fn mix(a: f32, b: f32, t: f32) -> f32 {
-    a + (b - a) * t
-}
-
-#[inline(always)]
-fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
-    let t = clamp((x - edge0) / (edge1 - edge0), 0.0, 1.0);
-    t * t * (3.0 - 2.0 * t)
-}
-
-#[inline(always)]
-fn tonemap(value: f32) -> f32 {
-    let x = clamp(value, 0.0, 4.0);
-    1.0 - exp_neg(x * 1.18)
-}
-
-#[inline(always)]
-fn to_byte(value: f32) -> u8 {
-    (clamp(value, 0.0, 1.0) * 255.0) as u8
-}
-
-#[inline(always)]
-fn clamp(value: f32, min: f32, max: f32) -> f32 {
-    if value < min {
-        min
-    } else if value > max {
-        max
-    } else {
-        value
-    }
+fn mix_seed<B: Bits>(value: B) -> B {
+    let value = value.xor(value.shift_right::<16>()).mul(0x7feb_352d);
+    let value = value.xor(value.shift_right::<15>()).mul(0x846c_a68b);
+    value.xor(value.shift_right::<16>())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::{Mutex, MutexGuard, OnceLock};
+
+    /// Render a whole frame and return its mean exposure.
+    fn render_frame(framebuffer: &mut [u8], elapsed_ms: f32, state: RenderState) -> f32 {
+        let total = render_rows(framebuffer, elapsed_ms, state, 0, state.height, 0);
+        total / (state.width * state.height) as f32
+    }
 
     /// Serialises the tests that drive the exported ABI.
     ///
@@ -938,6 +591,105 @@ mod tests {
         assert!(dynamic_pixels > state.width * state.height / 2);
     }
 
+    /// Frames chosen to be awkward: rows that end part-way through a group,
+    /// portrait and letterbox shapes, single pixels, late clocks, corner
+    /// pointers.
+    fn awkward_states() -> [(RenderState, f32); 6] {
+        let of = |width, height, seed, pointer_x, pointer_y, pointer_down| RenderState {
+            width,
+            height,
+            seed,
+            pointer_x,
+            pointer_y,
+            pointer_down,
+            intensity: 0.94,
+            hue: 0.2,
+            ..DEFAULT_STATE
+        };
+
+        [
+            (of(160, 98, 1770, 0.18, -0.24, 0.0), 2400.0),
+            (of(133, 71, u32::MAX, -2.0, 2.0, 1.0), 3.6e6),
+            (of(67, 142, 31, 1.4, 0.3, 1.0), 61_234.5),
+            (of(202, 9, 0, 0.0, 0.0, 0.0), 0.0),
+            (of(3, 5, 99, 0.0, 0.0, 0.0), 1000.0),
+            (of(1, 1, 5, 0.0, 0.0, 1.0), 1000.0),
+        ]
+    }
+
+    #[test]
+    fn four_lanes_draw_exactly_what_one_lane_draws() {
+        for mode in 0..MODE_COUNT {
+            for (case, (state, elapsed_ms)) in awkward_states().into_iter().enumerate() {
+                let state = RenderState { mode, ..state };
+                let mut narrow = vec![0; buffer_len(state)];
+                let mut wide = vec![1; buffer_len(state)];
+                let rows = 0..state.height;
+                let narrow_sum =
+                    render_rows_at::<f32>(&mut narrow, elapsed_ms, state, rows.clone(), 0);
+                let wide_sum = render_rows_at::<lane::Wide>(&mut wide, elapsed_ms, state, rows, 0);
+
+                assert!(narrow == wide, "mode {mode}, case {case}: pixels differ");
+                assert_eq!(
+                    narrow_sum.to_bits(),
+                    wide_sum.to_bits(),
+                    "mode {mode}, case {case}: exposure differs"
+                );
+            }
+        }
+    }
+
+    /// FNV-1a hashes of one frame per mode, taken from the scalar engine that
+    /// shipped in v1.0.0, whose first twelve modes match v0.5.0.
+    ///
+    /// A share link promises the same picture forever. If a hash changes, every
+    /// link to that mode has changed with it.
+    const GOLDEN: [u64; MODE_COUNT as usize] = [
+        0x1bb8_02d3_9e12_a011,
+        0x5def_21e7_814f_81ab,
+        0x9243_121e_92da_4fb9,
+        0xf2b6_1374_7308_a33a,
+        0xeb51_5940_ec2b_c307,
+        0x4f9b_409a_5263_79ad,
+        0xf80c_53d0_7a69_9d8e,
+        0x31a7_60ee_25fd_5ed5,
+        0x90bb_f1a4_f8fe_8881,
+        0x7417_293b_c457_c4a2,
+        0x8b0d_eb6c_a433_ffaf,
+        0x6e89_2210_da21_65ef,
+        0x7a3a_8c84_ace2_fa68,
+        0xe03f_e367_c2c0_8cdd,
+        0x2dc3_3431_0869_1135,
+        0x1f60_b86a_1f0b_b4f4,
+        0x865e_08bb_8af1_4a8e,
+        0x238e_2c68_06f1_0f07,
+        0xeb79_7901_170a_04d3,
+        0x19c9_5c58_6494_6344,
+    ];
+
+    #[test]
+    fn every_mode_still_draws_what_v1_0_drew() {
+        for (mode, expected) in GOLDEN.into_iter().enumerate() {
+            let state = RenderState {
+                mode: mode as u32,
+                seed: 1770,
+                intensity: 0.94,
+                hue: 0.2,
+                pointer_x: 0.18,
+                pointer_y: -0.24,
+                pointer_down: 1.0,
+                ..DEFAULT_STATE
+            };
+            let hash = frame_for(state, 2400.0)
+                .into_iter()
+                .fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+                    (hash ^ u64::from(byte)).wrapping_mul(0x100_0000_01b3)
+                });
+
+            assert_eq!(hash, expected, "mode {mode} draws a different picture");
+        }
+    }
+
     #[test]
     fn every_mode_renders_a_distinct_lit_frame() {
         let base = RenderState {
@@ -1063,23 +815,6 @@ mod tests {
     }
 
     #[test]
-    fn palette_and_tonemap_stay_in_displayable_ranges() {
-        for mode in 0..MODE_COUNT {
-            for step in -20..=20 {
-                let phase = step as f32 / 3.0;
-                let (r, g, b) = palette(mode, phase);
-                for channel in [r, g, b] {
-                    assert!(
-                        (0.0..=1.0).contains(&channel),
-                        "mode {mode} produced {channel} outside the displayable range"
-                    );
-                    assert!((0.0..=1.0).contains(&tonemap(channel * 2.0)));
-                }
-            }
-        }
-    }
-
-    #[test]
     fn flux_is_a_bounded_mean_exposure() {
         let flux = flux_for(DEFAULT_STATE, 1200.0);
 
@@ -1148,7 +883,7 @@ mod tests {
 
         // Flux is a mean, so changing the sample count must not move the meter.
         assert!(
-            abs(low - high) < 0.05,
+            f32::abs(low - high) < 0.05,
             "flux drifted between tiers ({low} vs {high})"
         );
     }
@@ -1182,7 +917,7 @@ mod tests {
                 let banded_flux = sum / (state.width * state.height) as f32;
                 let whole_flux = flux_for(state, 3100.0);
                 assert!(
-                    abs(banded_flux - whole_flux) < 1e-3,
+                    f32::abs(banded_flux - whole_flux) < 1e-3,
                     "scale {scale}, {bands} bands: flux {banded_flux} vs {whole_flux}"
                 );
             }
@@ -1219,7 +954,7 @@ mod tests {
         render(1000.0);
         let mean = clamped / (width() * height()) as f32;
         assert!(
-            abs(mean - flux()) < 1e-3,
+            f32::abs(mean - flux()) < 1e-3,
             "clamped band {mean} vs frame {}",
             flux()
         );
