@@ -52,7 +52,7 @@ async function dropOldReleases() {
   await Promise.all(old.map((name) => caches.delete(name)));
 }
 
-/** The newest page if the network answers in time, otherwise the saved one. */
+/** The newest page if the site sends it in time, otherwise the saved one. */
 async function page(request) {
   const saved = await caches.match("index.html", { cacheName: CACHE });
   const fresh = fetch(request);
@@ -62,7 +62,10 @@ async function page(request) {
   }
 
   return Promise.race([
-    fresh.catch(() => saved),
+    fresh.then(
+      (response) => (response.ok ? response : saved),
+      () => saved
+    ),
     new Promise((resolve) => setTimeout(resolve, PATIENCE_MS, saved))
   ]);
 }
