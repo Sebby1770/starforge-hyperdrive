@@ -2,6 +2,27 @@
 
 All notable changes to **starforge-hyperdrive** are documented here.
 
+## 1.1.0 - Unreleased
+
+### Added
+
+- A SIMD engine that shades four pixels at a time, about eight times as fast in
+  the classic modes and five times in the deep-space scenes. Browsers without
+  WebAssembly SIMD get the other build. Both draw bit-identical pictures.
+- A Max quality tier, 1920 × 1176. Automatic quality reaches it where it fits, and
+  held frames use it with SIMD and workers.
+- `<starforge-field>`, an element that puts a live scene on any page, and a button
+  that copies the code for the scene on screen.
+- `starforge`, a command that renders links to PNG and video without a browser.
+- Offline use after one visit, and installing as an app.
+- MIDI control: the first four knobs turned set the sliders, and notes pick scenes.
+- Browser tests in Chromium, Firefox and WebKit.
+
+### Changed
+
+- The engine is written over a `Lane` trait and has a safe Rust entry point,
+  `Picture::draw_rows`. Every scene draws exactly what it drew in 1.0.1.
+
 ## 1.0.1 - 2026-12-23
 
 ### Changed
