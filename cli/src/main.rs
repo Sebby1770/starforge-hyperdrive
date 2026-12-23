@@ -218,8 +218,10 @@ fn save_png(path: &str, (width, height): (u32, u32), frame: &[u8]) -> io::Result
     encoder.set_source_srgb(png::SrgbRenderingIntent::Perceptual);
     // Every pixel is opaque, so the alpha channel carries nothing.
     let rgb: Vec<u8> = frame
-        .chunks_exact(4)
-        .flat_map(|pixel| [pixel[0], pixel[1], pixel[2]])
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .flat_map(|&[red, green, blue, _]| [red, green, blue])
         .collect();
     let mut writer = encoder.write_header()?;
     writer.write_image_data(&rgb)?;

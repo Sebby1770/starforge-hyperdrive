@@ -136,6 +136,15 @@ Mean time for a 480 × 294 frame on one thread of an Apple M4 Pro:
 | 1.0.1 | 21.1 ms | 30.7 ms |
 | 1.1.0, SIMD | 2.6 ms | 5.5 ms |
 
+What `Auto` settles on there at 60 fps, with eight workers in Chromium:
+
+| Scene | 1.0.1 | 1.1.0 |
+| --- | --- | --- |
+| Singularity | 480 × 294 | 960 × 588 |
+| Hyperdrive | 640 × 392 | 1920 × 1176 |
+| Titan | 960 × 588 | 1920 × 1176 |
+| Aurora | 640 × 392 | 1920 × 1176 |
+
 ## Parallel rendering
 
 Every pixel depends only on its own coordinate and a handful of per-frame
@@ -210,7 +219,9 @@ The attributes are the share-link parameters above. `t` holds the frame at that 
 | Children | Laid out on top of the picture |
 | `load`, `error` | Events, once the first frame shows or if none can |
 
-The script is one self-contained file, so you can also copy it to your own site. It downloads both engines at once, about 90 KB compressed. A field starts when it is about to scroll into view and stops when it leaves, all fields on a page share one engine and at most four workers, and systems that ask for reduced motion get a still until `play()` is called. The picture is hidden from screen readers; describe it in your page if it carries meaning.
+The script is one self-contained file, so you can also copy it to your own site. It carries both engines and is under 100 KB compressed. A field starts when it is about to scroll into view and stops when it leaves, all fields on a page share one engine and at most four workers, and systems that ask for reduced motion get a still until `play()` is called. The picture is hidden from screen readers; describe it in your page if it carries meaning.
+
+A page with a Content Security Policy needs the script's origin and `'wasm-unsafe-eval'` in `script-src`, `data:` in `connect-src` and `'unsafe-inline'` in `style-src`. Add `blob:` to `worker-src` to draw on several threads; without it, a field uses the page's own.
 
 ## Command line
 

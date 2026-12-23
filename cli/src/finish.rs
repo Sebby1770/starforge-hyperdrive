@@ -94,7 +94,7 @@ pub fn finish(frame: &mut [u8], width: usize, height: usize, glow: f32) {
             let y = first_row + row;
             let v = (y as f32 + 0.5) / height as f32;
 
-            for (x, pixel) in pixels.chunks_exact_mut(4).enumerate() {
+            for (x, pixel) in pixels.as_chunks_mut::<4>().0.iter_mut().enumerate() {
                 let halo = bloom.as_ref().map_or([0.0; 3], |bloom| {
                     bloom
                         .sample((x as f32 + 0.5) / width as f32, v)

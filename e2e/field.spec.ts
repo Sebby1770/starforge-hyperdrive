@@ -121,10 +121,16 @@ test("follows the pointer only when asked to", async ({ page, site, guest }) => 
 });
 
 test.describe("under a strict security policy", () => {
-  test.use({ expected: /Content Security Policy/ });
+  test.use({ expected: /Content.Security.Policy/ });
 
   test("draws without workers where a page forbids them", async ({ page, site, guest }) => {
-    const policy = `script-src 'unsafe-inline' 'wasm-unsafe-eval' ${new URL(site).origin}; worker-src 'none'`;
+    // What the README tells a site to allow, and nothing else.
+    const policy = [
+      "default-src 'none'",
+      `script-src 'unsafe-inline' 'wasm-unsafe-eval' ${new URL(site).origin}`,
+      "connect-src data:",
+      "style-src 'unsafe-inline'"
+    ].join("; ");
     const html = embed(site, `<starforge-field mode="prism" t="4000"></starforge-field>`);
     await page.goto(await guest(html, { "content-security-policy": policy }));
     await drawn(page);

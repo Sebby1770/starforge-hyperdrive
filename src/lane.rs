@@ -509,11 +509,8 @@ mod tests {
             .iter()
             .flat_map(|a| SAMPLES.iter().map(move |b| (*a, *b)))
             .collect();
-        for chunk in pairs.chunks_exact(4) {
-            check(
-                core::array::from_fn(|i| chunk[i].0),
-                core::array::from_fn(|i| chunk[i].1),
-            );
+        for four in pairs.as_chunks::<4>().0 {
+            check(four.map(|(a, _)| a), four.map(|(_, b)| b));
         }
     }
 
