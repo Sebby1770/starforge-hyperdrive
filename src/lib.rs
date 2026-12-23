@@ -736,7 +736,8 @@ mod tests {
     }
 
     /// FNV-1a hashes of one frame per mode, taken from the scalar engine that
-    /// shipped in v1.0.0, whose first twelve modes match v0.5.0.
+    /// shipped in v1.0.0, whose first twelve modes match v0.5.0. Singularity's is
+    /// from v1.0.1, which gave it a better tracer.
     ///
     /// A share link promises the same picture forever. If a hash changes, every
     /// link to that mode has changed with it.
@@ -754,7 +755,7 @@ mod tests {
         0x8b0d_eb6c_a433_ffaf,
         0x6e89_2210_da21_65ef,
         0x7a3a_8c84_ace2_fa68,
-        0xe03f_e367_c2c0_8cdd,
+        0x34fb_4ff2_eaa0_ab2d,
         0x2dc3_3431_0869_1135,
         0x1f60_b86a_1f0b_b4f4,
         0x865e_08bb_8af1_4a8e,
@@ -764,7 +765,7 @@ mod tests {
     ];
 
     #[test]
-    fn every_mode_still_draws_what_v1_0_drew() {
+    fn every_mode_still_draws_what_it_drew_when_released() {
         for (mode, expected) in GOLDEN.into_iter().enumerate() {
             let state = RenderState {
                 mode: mode as u32,

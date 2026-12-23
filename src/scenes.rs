@@ -469,10 +469,28 @@ fn hyperdrive<L: Lane>(f: &Frame) -> impl FnMut(L, f32) -> V3<L> {
 const DISK_INNER: f32 = 2.5;
 const DISK_OUTER: f32 = 9.2;
 
+/// Focal length of the black hole camera, in field units.
+const LENS: f32 = 1.75;
+
+/// Where the black hole is seen from. The camera faces the hole.
+struct Camera {
+    /// Distance from the hole, and the direction of the camera from it.
+    distance: f32,
+    outward: V3<f32>,
+    ahead: V3<f32>,
+    right: V3<f32>,
+    up: V3<f32>,
+}
+
 /// A black hole, traced. Each ray is integrated through the Schwarzschild
 /// photon equation, so the arched far side of the disk, the photon ring and the
 /// bent starfield all fall out of the physics rather than being painted on.
 fn singularity<L: Lane>(f: &Frame) -> impl FnMut(L, f32) -> V3<L> {
+    // Rays passing this close to the photon sphere loop the hole and draw a ring
+    // thinner than a pixel, which one ray per pixel would break into dashes.
+    const RING: core::ops::Range<f32> = 2.55..2.75;
+    const TAPS: u32 = 4;
+
     // The pointer orbits the hole, pressing moves in.
     let azimuth = f.a * TURN + f.time * 0.045 + f.pointer_x * 0.55;
     let height = clamp(
@@ -493,87 +511,167 @@ fn singularity<L: Lane>(f: &Frame) -> impl FnMut(L, f32) -> V3<L> {
     let above = cross(flat, forward);
     let roll = (f.a - 0.5) * 0.7;
     let right = flat.times(cos(roll)) + above.times(sin(roll));
-    let up = cross(right, forward);
-    let ahead = forward.times(1.75);
-    // Light that has looped the hole forms a ring thinner than a pixel at the
-    // lower tiers, where it would break into dots. Fade it as it gets there.
-    let loop_gain = clamp(0.0056 / f.pixel, 0.0, 1.0);
-    let looped = L::splat(loop_gain * loop_gain * loop_gain);
+    let camera = Camera {
+        distance,
+        outward: eye.times(1.0 / distance),
+        ahead: forward.times(LENS),
+        right,
+        up: cross(right, forward),
+    };
+    let margin = distance * f.pixel / LENS;
 
     move |nx, ny| {
-        let mut v = normalize(ahead.lift() + right.lift() * nx - up.times(ny).lift());
-        let mut p = eye.lift();
-        let h = cross(p, v);
-        // Conserved along the ray; units have the horizon at radius 1.
-        let bend = dot(h, h) * -1.5;
+        let ny = L::splat(ny);
+        // A ray's closest aim depends only on how far its pixel is from the
+        // centre of the frame.
+        let radius = (nx * nx + ny * ny).sqrt();
+        let aim = radius * distance / (radius * radius + LENS * LENS).sqrt();
+        let near = aim.lt(L::splat(RING.start - margin));
+        let beyond = aim.gt(L::splat(RING.end + margin));
+        let single = near.or(beyond);
+        let ring = single.not();
         let mut light = v3(0.0, 0.0, 0.0);
-        let mut clear = L::splat(1.0);
-        let mut crossings = L::splat(0.0);
-        // Rays still travelling, and rays that will reach or have reached the sky.
-        let mut travelling = L::Mask::splat(true);
-        let mut open = L::Mask::splat(true);
 
-        for _ in 0..90 {
-            let r2 = dot(p, p);
-            let r = r2.sqrt();
-            let captured = travelling.and(r.lt(L::splat(1.01)));
-            // Outbound past the disk nothing is left to hit and little to bend.
-            let outbound = r.gt(L::splat(DISK_OUTER)).and(dot(p, v).gt(L::splat(0.0)));
-            let leaving = travelling.and(outbound);
-            if leaving.any() {
-                v = V3::select(leaving, v + remaining_bend(p, v, bend), v);
+        if single.any() {
+            light = trace(nx, ny, single, &camera, f);
+        }
+        if ring.any() {
+            // Average across the ring; along it nothing changes within a pixel.
+            let mut sum = v3(0.0, 0.0, 0.0);
+            for tap in 0..TAPS {
+                let offset = ((tap as f32 + 0.5) / TAPS as f32 - 0.5) * f.pixel;
+                let scale = L::splat(offset) / radius + 1.0;
+                sum = sum + trace(nx * scale, ny * scale, ring, &camera, f);
             }
-            open = open.and(captured.not());
-            travelling = travelling.and(captured.or(outbound).not());
-
-            if !travelling.any() {
-                break;
-            }
-
-            let step = clamp((r - 0.7) * 0.15, 0.045, 1.8);
-            let bent = v + p * (bend / (r2 * r2 * r) * step);
-            v = V3::select(travelling, bent, v);
-            let next = p + v * step;
-            let zero = L::splat(0.0);
-            let crossing = travelling.and(p.y.gt(zero).xor(next.y.gt(zero)));
-
-            if crossing.any() {
-                let hit = p + (next - p) * (p.y / (p.y - next.y));
-                let (glow, opacity) = accretion(hit, v, f);
-                crossings = L::select(crossing, crossings + 1.0, crossings);
-                let gain = L::select(crossings.gt(L::splat(2.0)), looped, L::splat(1.0));
-                light = V3::select(crossing, light + glow * (clear * gain), light);
-                clear = L::select(crossing, clear * one_minus(opacity), clear);
-
-                let hidden = crossing.and(clear.lt(L::splat(0.02)));
-                open = open.and(hidden.not());
-                travelling = travelling.and(hidden.not());
-            }
-
-            p = next;
+            light = V3::select(ring, sum.times(1.0 / TAPS as f32), light);
         }
 
-        if !open.any() {
-            return light;
-        }
-        V3::select(open, light + sky(normalize(v), f) * clear, light)
+        light
     }
 }
 
-/// The bending a ray leaving `p` along `v` has yet to go through: the integral
-/// of `bend * p / r^5` along the straight line out to infinity.
-///
-/// Rays stop at whichever step first clears the disk, so without this two
-/// neighbouring pixels could stop a step apart and slice a star between them.
+/// The light arriving along one ray, in the lanes that are `wanted`.
+fn trace<L: Lane>(nx: L, ny: L, wanted: L::Mask, camera: &Camera, f: &Frame) -> V3<L> {
+    // Where the path has turned inward past here, inside every bound orbit and
+    // the disk, it can only fall in. The photon sphere is at u = 2/3.
+    const CAPTURED: f32 = 0.7;
+    const HALF_TURN: f32 = TURN * 0.5;
+
+    let zero = L::splat(0.0);
+    let outward = camera.outward;
+    let ray = normalize(camera.ahead.lift() + camera.right.lift() * nx - camera.up.lift() * ny);
+    // Light round a black hole keeps to one plane, so its path is a curve
+    // r(phi) in polar coordinates, phi counted from the camera. With u = 1/r
+    // and the horizon at radius 1 it obeys u'' = 1.5 u^2 - u.
+    let inward = -dot(ray, outward.lift());
+    let sideways = ray + outward.lift() * inward;
+    let sine = dot(sideways, sideways).sqrt().at_least(1e-4);
+    let across = sideways * (L::splat(1.0) / sine);
+    let mut u = L::splat(1.0 / camera.distance);
+    let mut du = inward * u / sine;
+    let mut phi = zero;
+
+    // The path meets the disk's plane at one angle and every half turn after.
+    let (rise, lean) = (outward.y, across.y);
+    let scale = L::splat(1.0) / (lean * lean + rise * rise).sqrt().at_least(1e-6);
+    let side = if rise > 0.0 { -scale } else { scale };
+    let (cs, sn) = (lean * side, side * -rise);
+    let mut crossing = sn.atan2(cs);
+    let mut out = outward.lift() * cs + across * sn;
+    let mut along = across * cs - outward.lift() * sn;
+
+    let mut light = v3(0.0, 0.0, 0.0);
+    let mut clear = L::splat(1.0);
+    // Rays still travelling; rays that reached the sky, and the angle they left at.
+    let mut travelling = wanted;
+    let mut open = L::Mask::splat(false);
+    let mut exit = zero;
+
+    for _ in 0..64 {
+        // Nearly radial paths cover all their distance in a sliver of angle.
+        let steep = du.gt(L::splat(0.5));
+        let h = L::select(steep, L::splat(0.2) / du, L::splat(ORBIT_STEP));
+        let (next_u, next_du) = orbit_step(u, du, h);
+        // Cubic through both ends of the step, matching their slopes.
+        let rest = next_u - u - du * h;
+        let bow = (next_du - du) * h;
+        let (c2, c3) = (rest * 3.0 - bow, bow - rest * 2.0);
+        let at = |t: L| u + t * (du * h + t * (c2 + t * c3));
+        let slope = |t: L| du * h + t * (c2 * 2.0 + t * 3.0 * c3);
+
+        // u reaching zero is the ray reaching the sky.
+        let escaping = next_u.le(zero);
+        let mut end = L::splat(1.0);
+        if travelling.and(escaping).any() {
+            let t = u / (u - next_u);
+            let t = t - at(t) / slope(t);
+            end = L::select(escaping, t - at(t) / slope(t), end);
+        }
+        let reach = phi + end * h;
+
+        loop {
+            let hit = travelling.and(crossing.lt(reach));
+            if !hit.any() {
+                break;
+            }
+
+            let t = (crossing - phi) / h;
+            let r = L::splat(1.0) / at(t).at_least(1e-4);
+            let heading = along - out * (slope(t) / h * r);
+            let (glow, opacity) = accretion(out * r, heading, f);
+            light = V3::select(hit, light + glow * clear, light);
+            clear = L::select(hit, clear * one_minus(opacity), clear);
+            travelling = travelling.and(hit.and(clear.lt(L::splat(0.02))).not());
+
+            crossing = L::select(hit, crossing + HALF_TURN, crossing);
+            let turned = L::select(hit, L::splat(-1.0), L::splat(1.0));
+            out = out * turned;
+            along = along * turned;
+        }
+
+        let left = travelling.and(escaping);
+        exit = L::select(left, reach, exit);
+        open = open.or(left);
+        let captured = next_u.gt(L::splat(CAPTURED)).and(next_du.gt(zero));
+        travelling = travelling.and(escaping.or(captured).not());
+
+        if !travelling.any() {
+            break;
+        }
+
+        u = next_u;
+        du = next_du;
+        phi = phi + h;
+    }
+
+    if !open.any() {
+        return light;
+    }
+    let away = outward.lift() * exit.map(libm::cosf) + across * exit.map(libm::sinf);
+    V3::select(open, light + sky(away, f) * clear, light)
+}
+
+/// Angle covered by one step of a ray, in radians. Longer steps start to show
+/// in the photon ring first.
+const ORBIT_STEP: f32 = 0.4;
+
+/// One fourth-order Runge-Kutta step of `u'' = 1.5 u^2 - u`.
 #[inline(always)]
-fn remaining_bend<L: Lane>(p: V3<L>, v: V3<L>, bend: L) -> V3<L> {
-    let r = dot(p, p).sqrt();
-    let heading = normalize(v);
-    let along = dot(p, heading);
-    let u = along / r;
-    let across = (u + 2.0) / (r * 3.0 * r * r * r * (u + 1.0) * (u + 1.0));
-    let forward = L::splat(1.0) / (r * 3.0 * r * r);
-    ((p - heading * along) * across + heading * forward) * bend
+fn orbit_step<L: Lane>(u: L, du: L, h: L) -> (L, L) {
+    let pull = |u: L| (u * 1.5 - 1.0) * u;
+    let half = h * 0.5;
+    let sixth = h / 6.0;
+    let a1 = pull(u);
+    let v2 = du + a1 * half;
+    let a2 = pull(u + du * half);
+    let v3 = du + a2 * half;
+    let a3 = pull(u + v2 * half);
+    let v4 = du + a3 * h;
+    let a4 = pull(u + v3 * h);
+    (
+        u + (du + (v2 + v3) * 2.0 + v4) * sixth,
+        du + (a1 + (a2 + a3) * 2.0 + a4) * sixth,
+    )
 }
 
 /// Emission and opacity of the accretion disk where a ray crosses it.
@@ -1222,20 +1320,26 @@ mod tests {
     }
 
     #[test]
-    fn remaining_bend_matches_stepping_the_ray_out() {
-        let p: V3<f32> = v3(6.0, 3.0, 7.0);
-        let v = normalize(v3(0.9, -0.1, 0.5));
-        let mut stepped = v3(0.0, 0.0, 0.0);
-        let mut t = 0.0_f32;
-        while t < 400.0 {
-            let dt = 0.002 + t * 0.002;
-            let at = p + v * (t + dt * 0.5);
-            let r = dot(at, at).sqrt();
-            stepped = stepped + at * (-50.0 * dt / r.powi(5));
-            t += dt;
+    fn orbit_steps_conserve_the_impact_parameter() {
+        // du^2 + u^2 - u^3 is constant along a photon path, at 1 / b^2. Paths
+        // aimed inside b = sqrt(27)/2 fall in; the rest swing past.
+        for (b, falls) in [(2.4_f32, true), (2.75, false), (4.0, false), (9.0, false)] {
+            let mut u = 1.0 / 14.0_f32;
+            let mut du = (1.0 / (b * b) - u * u + u * u * u).sqrt();
+            let mut captured = false;
+
+            for _ in 0..64 {
+                (u, du) = orbit_step(u, du, ORBIT_STEP);
+                captured = u > 0.7 && du > 0.0;
+                if captured || u <= 0.0 {
+                    break;
+                }
+                let kept = du * du + u * u - u * u * u;
+                assert!((kept * b * b - 1.0).abs() < 0.01, "b {b} drifted to {kept}");
+            }
+
+            assert_eq!(captured, falls, "impact parameter {b}");
         }
-        let miss = remaining_bend(p, v, -50.0) - stepped;
-        assert!(dot(miss, miss).sqrt() < 1e-4);
     }
 
     #[test]

@@ -25,7 +25,6 @@ pub(crate) trait Mask: Copy {
     fn splat(value: bool) -> Self;
     fn and(self, other: Self) -> Self;
     fn or(self, other: Self) -> Self;
-    fn xor(self, other: Self) -> Self;
     fn not(self) -> Self;
     /// Whether any lane is set.
     fn any(self) -> bool;
@@ -157,10 +156,6 @@ impl Mask for bool {
     #[inline(always)]
     fn or(self, other: Self) -> Self {
         self | other
-    }
-    #[inline(always)]
-    fn xor(self, other: Self) -> Self {
-        self ^ other
     }
     #[inline(always)]
     fn not(self) -> Self {
@@ -349,10 +344,6 @@ mod wide {
         #[inline(always)]
         fn or(self, other: Self) -> Self {
             WideMask(vector::or(self.0, other.0))
-        }
-        #[inline(always)]
-        fn xor(self, other: Self) -> Self {
-            WideMask(vector::xor(self.0, other.0))
         }
         #[inline(always)]
         fn not(self) -> Self {

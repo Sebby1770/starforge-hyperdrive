@@ -103,7 +103,7 @@ at more samples instead of reframing it.
 | High | 640 × 392 | |
 | Ultra | 960 × 588 | Held frame while quality is automatic |
 
-`Auto` opens at the floor and climbs only when the next tier up is *projected*
+`Auto` opens at the floor, or one tier up with a worker pool, and climbs only when the next tier up is *projected*
 to fit inside the frame budget, so a machine is never shown a quality drop a
 second after load, and the controller settles rather than oscillating between
 two neighbouring tiers.

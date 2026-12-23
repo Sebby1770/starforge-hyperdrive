@@ -220,6 +220,13 @@ async function startPool() {
   );
   meters.backend.textContent = backendLabel();
   governor.reset();
+
+  // With workers sharing the load the lowest tier is needlessly coarse to open
+  // on. A machine that cannot keep up steps back down within a few frames.
+  if (pool) {
+    governor.scale = Math.max(governor.scale, engine.lane_width() > 1 ? 4 : 3);
+  }
+
   paint();
 }
 
@@ -645,7 +652,7 @@ function setPlaying(next: boolean, message?: string) {
 
   isPlaying = next;
   pulse = { bass: 0, level: 0 };
-  governor.reset();
+  governor.restart();
 
   if (isPlaying) {
     startAnimation();

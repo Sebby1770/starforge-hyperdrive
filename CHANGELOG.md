@@ -2,6 +2,18 @@
 
 All notable changes to **starforge-hyperdrive** are documented here.
 
+## 1.0.1 - 2026-12-23
+
+### Changed
+
+- Singularity renders in a little over half the time. Rays now follow the
+  photon orbit equation in their own plane instead of stepping through space,
+  which is also more accurate, so stars and the photon ring sit very slightly
+  differently from 1.0.0.
+- The photon ring is a continuous line rather than a string of dashes.
+- Auto quality learns what a frame really costs at each size, so it no longer
+  stays coarse when a sharper size would fit. With workers it opens one size up.
+
 ## 1.0.0 - 2026-12-23
 
 ### Added
