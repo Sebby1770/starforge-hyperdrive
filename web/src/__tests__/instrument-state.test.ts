@@ -208,7 +208,7 @@ describe("resolution ladder", () => {
 });
 
 describe("nextAdaptiveScale", () => {
-  const budget = 16;
+  const budget = 11;
 
   it("drops a tier when the engine overruns its budget", () => {
     expect(nextAdaptiveScale(4, 30, budget)).toBe(3);
@@ -235,7 +235,7 @@ describe("nextAdaptiveScale", () => {
     // next one up must be a fixed point of the controller.
     let scale = 3;
     for (let i = 0; i < 20; i += 1) {
-      scale = nextAdaptiveScale(scale, 12, budget);
+      scale = nextAdaptiveScale(scale, 9, budget);
     }
     expect(scale).toBe(3);
   });
@@ -250,6 +250,19 @@ describe("nextAdaptiveScale", () => {
     expect(nextAdaptiveScale(6, 13, poolBudget)).toBe(6);
     // The stricter main-thread budget would have kept the same machine at High.
     expect(nextAdaptiveScale(4, 6.3, budget)).toBe(4);
+  });
+
+  it("tells the fixed cost of a frame from the cost of its pixels", () => {
+    // 5 ms at 320x196 and 7 ms at 480x294 put the next tier near 9.8 ms. With
+    // one measurement the guess is 11 and it stays put.
+    expect(nextAdaptiveScale(3, 7, budget)).toBe(3);
+    expect(nextAdaptiveScale(3, 7, budget, { 2: 5 })).toBe(4);
+  });
+
+  it("does not retry a tier it had to leave until frames get cheaper", () => {
+    const costs = { 3: 8, 4: 18 };
+    expect(nextAdaptiveScale(3, 8, 13.3, costs)).toBe(3);
+    expect(nextAdaptiveScale(3, 5, 13.3, costs)).toBe(4);
   });
 
   it("recovers from an unknown scale", () => {

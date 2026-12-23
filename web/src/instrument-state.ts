@@ -340,18 +340,24 @@ export function resolutionForScale(scale: number) {
   return { width: TILE_WIDTH * scale, height: TILE_HEIGHT * scale };
 }
 
+/** Frame cost seen at each scale, in milliseconds, for the current scene. */
+export type ScaleCosts = Partial<Record<number, number>>;
+
 /**
  * Picks the next adaptive scale from the most recent engine frame cost.
  *
- * The engine's cost is very close to linear in pixel count, so the projected
- * cost of a neighbouring tier is the measured cost rescaled by its pixel ratio.
- * Deciding on the projection rather than on the current tier's own budget keeps
- * the controller from oscillating between two tiers that straddle the target.
+ * Every frame pays a fixed cost for handing work to the workers as well as one
+ * per pixel, so scaling by pixels alone overstates the next tier. Once a second
+ * tier has been measured the two are told apart, and a tier already tried is
+ * judged on how it compared then. Deciding on the projection, rather than on the
+ * current tier's own budget, keeps the controller from oscillating between two
+ * tiers that straddle the target.
  */
 export function nextAdaptiveScale(
   currentScale: number,
   frameMs: number,
-  budgetMs: number
+  budgetMs: number,
+  costs: ScaleCosts = {}
 ): number {
   const index = ADAPTIVE_SCALES.indexOf(currentScale as (typeof ADAPTIVE_SCALES)[number]);
 
@@ -367,11 +373,26 @@ export function nextAdaptiveScale(
 
   if (index < ADAPTIVE_SCALES.length - 1) {
     const next = ADAPTIVE_SCALES[index + 1];
-    const projected = (frameMs * pixelsFor(next)) / pixelsFor(currentScale);
+    const below = index > 0 ? costs[ADAPTIVE_SCALES[index - 1]] : undefined;
+    const here = costs[currentScale];
+    const above = costs[next];
+    const byPixels = pixelsFor(next) / pixelsFor(currentScale);
+    // Until there is a second measurement, take a quarter of the cost as fixed.
+    let growth = 1 + (byPixels - 1) * 0.75;
 
-    // Only climb when the higher tier is projected to land clearly inside the
-    // budget, so a tier that would immediately be demoted is never selected.
-    if (projected < budgetMs * 0.8) {
+    if (above !== undefined && here !== undefined) {
+      growth = above / here;
+    } else if (below !== undefined) {
+      const pixels = pixelsFor(currentScale) - pixelsFor(ADAPTIVE_SCALES[index - 1]);
+      const perPixel = (frameMs - below) / pixels;
+      growth = 1 + (perPixel * (pixelsFor(next) - pixelsFor(currentScale))) / frameMs;
+    }
+
+    // Only climb when the higher tier is projected to fit. If it disappoints, its
+    // cost is remembered and it is not tried again until frames get cheaper.
+    const projected = frameMs * Math.min(byPixels, Math.max(1, growth));
+
+    if (projected < budgetMs * 0.92) {
       return next;
     }
   }

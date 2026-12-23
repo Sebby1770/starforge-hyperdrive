@@ -34,7 +34,8 @@ import {
   parseInstrumentState,
   resolutionForScale,
   type InstrumentState,
-  type QualityTier
+  type QualityTier,
+  type ScaleCosts
 } from "./instrument-state";
 import { isInteractiveShortcutTarget } from "./keyboard";
 import { startRecording, type Recording } from "./recorder";
@@ -123,6 +124,7 @@ const undoStack: InstrumentState[] = [];
 let playbackScale: number = ADAPTIVE_SCALES[0];
 let engineMs = 0;
 let engineSamples = 0;
+let scaleCosts: ScaleCosts = {};
 let metrics: RenderMetrics = { uploadMs: 0, drawMs: 0 };
 let lastFlux = 0;
 let framesShown = 0;
@@ -238,7 +240,15 @@ async function startPool() {
       }) as unknown as PoolWorker
   );
   meters.backend.textContent = backendLabel();
+  scaleCosts = {};
   resetMeasurements();
+
+  // With workers sharing the load the floor is needlessly coarse to open on.
+  // A machine that cannot keep up steps back down within a few frames.
+  if (pool && playbackScale === ADAPTIVE_SCALES[0]) {
+    playbackScale = ADAPTIVE_SCALES[1];
+  }
+
   paint();
 }
 
@@ -436,6 +446,7 @@ function abandonPool() {
     pool.dispose();
     pool = null;
     meters.backend.textContent = backendLabel();
+    scaleCosts = {};
     resetMeasurements();
     say("Parallel rendering stopped, so frames now render on one thread.", true);
   }
@@ -459,10 +470,11 @@ function adaptQuality() {
     return;
   }
 
-  const next = nextAdaptiveScale(playbackScale, engineMs, budget);
+  const next = nextAdaptiveScale(playbackScale, engineMs, budget, scaleCosts);
   engineSamples = 0;
 
   if (next !== playbackScale) {
+    scaleCosts[playbackScale] = engineMs;
     playbackScale = next;
     resetMeasurements();
   }
@@ -565,6 +577,7 @@ function update(next: InstrumentState, message?: string) {
 
   if (state.mode !== previous.mode || state.quality !== previous.quality) {
     // Scenes differ widely in cost, so old measurements say nothing.
+    scaleCosts = {};
     resetMeasurements();
   }
 
