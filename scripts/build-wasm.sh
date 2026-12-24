@@ -45,6 +45,10 @@ build() {
 mkdir -p "$OUT_DIR"
 
 # Separate target directories, so neither build discards the other's cache.
+# Made here because cargo creates a missing one under a temporary name and renames
+# it into place, which can pull `target` out from under the other build.
+mkdir -p "$ROOT_DIR/target/simd"
+
 build starforge_hyperdrive.wasm "$ROOT_DIR/target" "" &
 baseline=$!
 build starforge_hyperdrive_simd.wasm "$ROOT_DIR/target/simd" \
