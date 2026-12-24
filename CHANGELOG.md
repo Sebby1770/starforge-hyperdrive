@@ -2,6 +2,13 @@
 
 All notable changes to **starforge-hyperdrive** are documented here.
 
+## Unreleased
+
+### Fixed
+
+- A clean build could fail now and then, because its two engine builds raced to
+  create the same folder.
+
 ## 1.1.0 - 2026-12-23
 
 ### Added
